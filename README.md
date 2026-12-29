@@ -57,7 +57,7 @@ EA menggabungkan 3 lapisan sumber berita secara otomatis dan menghapus duplikat 
 1. **Unified CSV dari `tools/news_sync.py` (ForexFactory + Investing.com)**:
    - Skrip Python mengambil jadwal kalender dari `https://nfs.faireconomy.media/ff_calendar_thisweek.json` dan `https://www.investing.com/economic-calendar/Service/getCalendarFilteredData`, menormalkan waktu ke **UTC**, menggabungkan keduanya, lalu menyimpannya ke `%APPDATA%\MetaQuotes\Terminal\Common\Files\PriceActionXAU\news_unified.csv`.
    - Karena tersimpan di `Common\Files`, data ini bisa dibaca baik saat live trading maupun di **MT5 Strategy Tester**.
-   - Catatan: Investing.com terkadang mengaktifkan proteksi Cloudflare (HTTP 403) pada permintaan HTTP standar. Jika muncul pesan tersebut saat menjalankan `news_sync.py`, Anda dapat memasang paket opsional `pip install cloudscraper` atau mengandalkan kombinasi ForexFactory + MT5 Native Calendar yang tetap berjalan penuh.
+   - Catatan: Investing.com mengaktifkan proteksi Cloudflare WAF (HTTP 403) pada banyak IP VPS/datacenter. Oleh karena itu `news_sync.py` secara default menyinkronkan ForexFactory tanpa error 403 (opsi `--with-investing` tersedia jika dijalankan dari jaringan yang tidak diblokir), sementara **MT5 Native Calendar** tetap berjalan otomatis di dalam MT5.
 2. **ForexFactory Native `WebRequest` di MQL5**:
    - EA mengunduh feed ForexFactory langsung dengan cache disk minimal 60 menit (tidak pernah memanggil `WebRequest` di dalam `OnTick`) agar aman dari batas rate limit FairEconomy.
 3. **MT5 Built-In Economic Calendar (`CalendarValueHistory`)**:

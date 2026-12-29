@@ -16,9 +16,9 @@ private:
 
    bool     CheckValidSupportAtPivot(const MqlRates &rates[], const int pivotIdx, const double avgRange, double &zoneLow, double &zoneHigh) const;
    bool     CheckValidResistanceAtPivot(const MqlRates &rates[], const int pivotIdx, const double avgRange, double &zoneLow, double &zoneHigh) const;
-   void     ExtractTimeframeZones(const ENUM_TIMEFRAMES tf, const int lookbackBars, const double mergeDist);
+   void     ExtractTimeframeZones(const ENUM_TIMEFRAMES tf, const int lookbackBars, const double mergeDist, const double maxPivotBand);
    void     AddOrMergeZone(const SSnrZone &candidate, const double mergeDist);
-   void     ScoreAndClassifyZones(const MqlRates &structRates[], const double avgStructRange);
+   void     ScoreAndClassifyZones(const MqlRates &structRates[], const double avgEntryRange);
 
 public:
             CSnrEngine();
@@ -208,7 +208,7 @@ void CSnrEngine::AddOrMergeZone(const SSnrZone &candidate, const double mergeDis
    m_zones[total] = candidate;
   }
 
-void CSnrEngine::ExtractTimeframeZones(const ENUM_TIMEFRAMES tf, const int lookbackBars, const double mergeDist)
+void CSnrEngine::ExtractTimeframeZones(const ENUM_TIMEFRAMES tf, const int lookbackBars, const double mergeDist, const double maxPivotBand)
   {
    MqlRates rates[];
    ArraySetAsSeries(rates, true);
@@ -220,6 +220,7 @@ void CSnrEngine::ExtractTimeframeZones(const ENUM_TIMEFRAMES tf, const int lookb
    double avgRange = PA_AvgCandleRange(rates, 1, MathMin(50, copied - 2));
    if(avgRange <= 0.0)
       return;
+   double bandCap = (maxPivotBand > 0.0) ? MathMin(avgRange * 0.45, maxPivotBand) : (avgRange * 0.45);
 
    int oldest = copied - 1 - m_leftBars;
    int newest = m_rightBars + 1;
@@ -242,13 +243,15 @@ void CSnrEngine::ExtractTimeframeZones(const ENUM_TIMEFRAMES tf, const int lookb
       if(isPivotL)
         {
          double zLow = rates[i].low;
-         double zHigh = MathMin(rates[i].low + avgRange * 0.45, MathMin(rates[i].open, rates[i].close));
+         double zHigh = MathMin(rates[i].low + bandCap, MathMin(rates[i].open, rates[i].close));
          if(zHigh <= zLow)
-            zHigh = zLow + avgRange * 0.25;
+            zHigh = zLow + bandCap * 0.55;
 
          double validLow = zLow;
          double validHigh = zHigh;
          bool validSnr = CheckValidSupportAtPivot(rates, i, avgRange, validLow, validHigh);
+         if(validSnr && (validHigh - validLow) > bandCap)
+            validHigh = validLow + bandCap;
 
          SSnrZone z;
          ZeroMemory(z);
@@ -270,13 +273,15 @@ void CSnrEngine::ExtractTimeframeZones(const ENUM_TIMEFRAMES tf, const int lookb
       if(isPivotH)
         {
          double zHigh = rates[i].high;
-         double zLow = MathMax(rates[i].high - avgRange * 0.45, MathMax(rates[i].open, rates[i].close));
+         double zLow = MathMax(rates[i].high - bandCap, MathMax(rates[i].open, rates[i].close));
          if(zLow >= zHigh)
-            zLow = zHigh - avgRange * 0.25;
+            zLow = zHigh - bandCap * 0.55;
 
          double validLow = zLow;
          double validHigh = zHigh;
          bool validSnr = CheckValidResistanceAtPivot(rates, i, avgRange, validLow, validHigh);
+         if(validSnr && (validHigh - validLow) > bandCap)
+            validLow = validHigh - bandCap;
 
          SSnrZone z;
          ZeroMemory(z);
@@ -297,7 +302,7 @@ void CSnrEngine::ExtractTimeframeZones(const ENUM_TIMEFRAMES tf, const int lookb
      }
   }
 
-void CSnrEngine::ScoreAndClassifyZones(const MqlRates &structRates[], const double avgStructRange)
+void CSnrEngine::ScoreAndClassifyZones(const MqlRates &structRates[], const double avgEntryRange)
   {
    int total = ArraySize(m_zones);
    int bars = ArraySize(structRates);
@@ -308,8 +313,8 @@ void CSnrEngine::ScoreAndClassifyZones(const MqlRates &structRates[], const doub
 
    for(int i = 0; i < total; i++)
      {
-      // Cap excessively wide merged zones around their midpoint so SL placement stays tight.
-      double maxWidth = avgStructRange * 1.4;
+      // Cap zone thickness relative to entry TF range so SL distances stay realistic on Gold and Forex.
+      double maxWidth = avgEntryRange * 0.90;
       if(maxWidth > 0.0 && (m_zones[i].priceHigh - m_zones[i].priceLow) > maxWidth)
         {
          double half = maxWidth * 0.5;
@@ -398,19 +403,24 @@ bool CSnrEngine::Rebuild(const ENUM_TIMEFRAMES macroTf1, const ENUM_TIMEFRAMES m
    if(copied < 30)
       return false;
 
-   double avgStructRange = PA_AvgCandleRange(structRates, 1, MathMin(50, copied - 2));
-   if(avgStructRange <= 0.0)
+   MqlRates entryRates[];
+   ArraySetAsSeries(entryRates, true);
+   int copiedEntry = CopyRates(m_symbol, entryTf, 0, 80, entryRates);
+   double avgEntryRange = (copiedEntry >= 25) ? PA_AvgCandleRange(entryRates, 1, 35) : PA_AvgCandleRange(structRates, 1, 35);
+   if(avgEntryRange <= 0.0)
       return false;
 
-   double mergeDist = avgStructRange * m_zoneMergeFactor;
+   // Anchor zone clustering to entry TF range to prevent wide H4 bands from snowball-merging.
+   double mergeDist = avgEntryRange * m_zoneMergeFactor;
+   double pivotBandCap = avgEntryRange * 0.70;
 
-   ExtractTimeframeZones(macroTf1, 100, mergeDist);
-   ExtractTimeframeZones(macroTf2, 160, mergeDist);
-   ExtractTimeframeZones(structTf, 220, mergeDist);
+   ExtractTimeframeZones(macroTf1, 100, mergeDist, pivotBandCap);
+   ExtractTimeframeZones(macroTf2, 160, mergeDist, pivotBandCap);
+   ExtractTimeframeZones(structTf, 220, mergeDist, pivotBandCap);
    if(entryTf != structTf)
-      ExtractTimeframeZones(entryTf, 160, mergeDist * 0.75);
+      ExtractTimeframeZones(entryTf, 160, mergeDist * 0.75, pivotBandCap * 0.85);
 
-   ScoreAndClassifyZones(structRates, avgStructRange);
+   ScoreAndClassifyZones(structRates, avgEntryRange);
    return (ArraySize(m_zones) > 0);
   }
 
@@ -438,7 +448,7 @@ bool CSnrEngine::FindNearestOpposingZone(const ENUM_TREND_DIR dir, const double 
 
    for(int i = 0; i < total; i++)
      {
-      if(m_zones[i].strengthScore < 5)
+      if(m_zones[i].strengthScore < 3)
          continue;
 
       if(dir == TREND_BULL && m_zones[i].priceLow > refPrice)

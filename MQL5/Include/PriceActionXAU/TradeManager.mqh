@@ -15,7 +15,7 @@ private:
 
    ENUM_ORDER_TYPE_FILLING ResolveFillingMode() const;
    double    NormalizeVolume(const double rawLot) const;
-   double    CalculateLotSize(const double entryPrice, const double slPrice) const;
+   double    CalculateLotSize(const double entryPrice, const double slPrice, double &outActualRiskPct) const;
    bool      SendOrderWithRetry(MqlTradeRequest &req, MqlTradeResult &res) const;
    bool      ModifyPositionSlTp(const ulong ticket, const double newSl, const double newTp) const;
    bool      ClosePartialPosition(const ulong ticket, const ENUM_POSITION_TYPE posType, const double closeVol) const;
@@ -76,27 +76,29 @@ double CTradeManager::NormalizeVolume(const double rawLot) const
    return NormalizeDouble(normalized, 2);
   }
 
-double CTradeManager::CalculateLotSize(const double entryPrice, const double slPrice) const
+double CTradeManager::CalculateLotSize(const double entryPrice, const double slPrice, double &outActualRiskPct) const
   {
-   if(m_cfg.lotMode == LOT_FIXED)
-      return NormalizeVolume(m_cfg.fixedLot);
-
+   outActualRiskPct = 0.0;
    double riskDist = MathAbs(entryPrice - slPrice);
    double tickSize = SymbolInfoDouble(m_symbol, SYMBOL_TRADE_TICK_SIZE);
    double tickVal  = SymbolInfoDouble(m_symbol, SYMBOL_TRADE_TICK_VALUE_LOSS);
    if(tickVal <= 0.0)
       tickVal = SymbolInfoDouble(m_symbol, SYMBOL_TRADE_TICK_VALUE);
 
-   if(riskDist <= 0.0 || tickSize <= 0.0 || tickVal <= 0.0)
-      return NormalizeVolume(m_cfg.fixedLot);
-
    double equity = MathMin(AccountInfoDouble(ACCOUNT_BALANCE), AccountInfoDouble(ACCOUNT_EQUITY));
-   double riskMoney = equity * (m_cfg.riskPercent / 100.0);
-   double lossPerLot = (riskDist / tickSize) * tickVal;
-   if(lossPerLot <= 0.0)
-      return NormalizeVolume(m_cfg.fixedLot);
+   double lossPerLot = (tickSize > 0.0 && tickVal > 0.0) ? ((riskDist / tickSize) * tickVal) : 0.0;
 
-   return NormalizeVolume(riskMoney / lossPerLot);
+   double lot = NormalizeVolume(m_cfg.fixedLot);
+   if(m_cfg.lotMode == LOT_RISK_PERCENT && lossPerLot > 0.0 && equity > 0.0)
+     {
+      double riskMoney = equity * (m_cfg.riskPercent / 100.0);
+      lot = NormalizeVolume(riskMoney / lossPerLot);
+     }
+
+   if(lossPerLot > 0.0 && equity > 0.0)
+      outActualRiskPct = ((lossPerLot * lot) / equity) * 100.0;
+
+   return lot;
   }
 
 bool CTradeManager::SendOrderWithRetry(MqlTradeRequest &req, MqlTradeResult &res) const
@@ -347,7 +349,14 @@ bool CTradeManager::ExecuteSetup(const STradeSetup &setup)
    if(CountOpenPositions(false) >= m_cfg.maxOpenTradesTotal)
       return false;
 
-   double lot = CalculateLotSize(setup.entryPrice, setup.stopLoss);
+   double actualRiskPct = 0.0;
+   double lot = CalculateLotSize(setup.entryPrice, setup.stopLoss, actualRiskPct);
+   if(m_cfg.lotMode == LOT_RISK_PERCENT && m_cfg.maxActualRiskPct > 0.0 && actualRiskPct > m_cfg.maxActualRiskPct)
+     {
+      Print("PriceActionXAU skipped: min-lot actual risk ", DoubleToString(actualRiskPct, 2),
+            "% exceeds cap ", DoubleToString(m_cfg.maxActualRiskPct, 2), "%");
+      return false;
+     }
 
    MqlTradeRequest req;
    MqlTradeResult res;
@@ -481,6 +490,16 @@ void CTradeManager::ManageOpenPositions(const CMarketStructure &entryStruct, con
          if((posType == POSITION_TYPE_BUY && (desiredSl <= 0.0 || bePrice > desiredSl)) ||
             (posType == POSITION_TYPE_SELL && (desiredSl <= 0.0 || bePrice < desiredSl)))
             desiredSl = bePrice;
+        }
+
+      // Step-lock secures a fraction of R before a slower H1 HL/LH swing pivot confirms.
+      if(m_cfg.stepLockTriggerRR > 0.0 && m_cfg.stepLockProfitRR > 0.0 && currentRR >= m_cfg.stepLockTriggerRR)
+        {
+         double lockDist = initialRisk * m_cfg.stepLockProfitRR;
+         double stepSl = (posType == POSITION_TYPE_BUY) ? (openPrice + lockDist) : (openPrice - lockDist);
+         if((posType == POSITION_TYPE_BUY && stepSl < curPrice && (desiredSl <= 0.0 || stepSl > desiredSl)) ||
+            (posType == POSITION_TYPE_SELL && stepSl > curPrice && (desiredSl <= 0.0 || stepSl < desiredSl)))
+            desiredSl = stepSl;
         }
 
       // Pure Price Action trailing moves SL behind newly confirmed HL (buy) or LH (sell).

@@ -230,6 +230,7 @@ struct SEaConfig
    int             maxPullbackRetests;
 
    bool            followTrendOnly;
+   bool            requireD1NonConflict;
    bool            allowCounterTrendAtKeyLevel;
    bool            enableRbsSbrBase;
    bool            enableSwapFlip;
@@ -238,8 +239,13 @@ struct SEaConfig
    bool            enableTrendlineSnr;
    int             minConfluenceScore;
 
+   bool            useSessionFilter;
+   int             sessionStartHourUtc;
+   int             sessionEndHourUtc;
+
    ENUM_LOT_MODE   lotMode;
    double          riskPercent;
+   double          maxActualRiskPct;
    double          fixedLot;
    double          minRR;
    double          defaultRR;
@@ -255,6 +261,8 @@ struct SEaConfig
    bool            useBreakeven;
    double          breakevenTriggerRR;
    double          breakevenLockPoints;
+   double          stepLockTriggerRR;
+   double          stepLockProfitRR;
    bool            useStructureTrailing;
    double          trailingBufferFactor;
 
@@ -535,6 +543,19 @@ bool PA_IsGoldSymbol(const string symbol)
    string quoteCcy = "";
    PA_ExtractCurrencies(symbol, baseCcy, quoteCcy);
    return (baseCcy == "XAU" || StringFind(symbol, "GOLD") >= 0);
+  }
+
+bool PA_IsWithinSessionUtc(const int brokerUtcOffsetHours, const int startHourUtc, const int endHourUtc)
+  {
+   datetime utcNow = MQLInfoInteger(MQL_TESTER)
+                     ? (datetime)(TimeCurrent() - brokerUtcOffsetHours * 3600)
+                     : TimeGMT();
+   MqlDateTime dt;
+   TimeToStruct(utcNow, dt);
+   int h = dt.hour;
+   if(startHourUtc <= endHourUtc)
+      return (h >= startHourUtc && h <= endHourUtc);
+   return (h >= startHourUtc || h <= endHourUtc);
   }
 
 string PA_TrendToString(const ENUM_TREND_DIR dir)

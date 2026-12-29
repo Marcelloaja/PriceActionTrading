@@ -248,7 +248,7 @@ void CChartVisuals::Render(const SStructureSnapshot &w1Snap,
    ObjectSetInteger(0, bgName, OBJPROP_XDISTANCE, 12);
    ObjectSetInteger(0, bgName, OBJPROP_YDISTANCE, 22);
    ObjectSetInteger(0, bgName, OBJPROP_XSIZE, 355);
-   ObjectSetInteger(0, bgName, OBJPROP_YSIZE, 212);
+   ObjectSetInteger(0, bgName, OBJPROP_YSIZE, 232);
    ObjectSetInteger(0, bgName, OBJPROP_BGCOLOR, C'20,24,30');
    ObjectSetInteger(0, bgName, OBJPROP_BORDER_COLOR, C'64,74,88');
    ObjectSetInteger(0, bgName, OBJPROP_BORDER_TYPE, BORDER_FLAT);
@@ -319,6 +319,12 @@ void CChartVisuals::Render(const SStructureSnapshot &w1Snap,
                     + " | MinScore: " + IntegerToString(m_cfg.minConfluenceScore)
                     + " | RR>=1:" + DoubleToString(m_cfg.minRR, 1);
    DrawHudLabel("HUD_MODE", 22, 204, modeStr, txtMute, 8);
+
+   bool sessOpen = (!m_cfg.useSessionFilter || PA_IsWithinSessionUtc(m_cfg.brokerUtcOffsetFallback, m_cfg.sessionStartHourUtc, m_cfg.sessionEndHourUtc));
+   string sessStr = m_cfg.useSessionFilter
+                    ? ("Session (UTC): " + (sessOpen ? "OPEN " : "CLOSED ") + "(" + IntegerToString(m_cfg.sessionStartHourUtc) + "-" + IntegerToString(m_cfg.sessionEndHourUtc) + ")")
+                    : "Session (UTC): 24H ACTIVE";
+   DrawHudLabel("HUD_SESS", 22, 222, sessStr, sessOpen ? colBull : colWarn, 8);
 
    ChartRedraw(0);
   }

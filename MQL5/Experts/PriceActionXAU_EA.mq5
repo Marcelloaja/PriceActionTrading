@@ -28,26 +28,31 @@ input int             InpMaxEngulfBars       = 3;           // Max Candles for M
 input int             InpMaxBaseCandles      = 4;           // Max Consolidation Candles in Base
 input double          InpBaseBodyRatio       = 0.55;        // Max Base Candle Body (x Avg Range)
 input double          InpImpulseMultiplier   = 1.60;        // Min Breakout/Departure Impulse (x Avg Range)
-input double          InpZoneMergeFactor     = 0.65;        // SNR Zone Clustering Distance (x H4 Avg Range)
+input double          InpZoneMergeFactor     = 0.55;        // SNR Zone Clustering Distance (x Entry Avg Range)
 input int             InpMaxPullbackRetests  = 3;           // Max Pullback Retests Allowed per Flip/Base
 
 input group "3. Setup Strategy & Trend Discipline"
 input bool            InpFollowTrendOnly     = true;        // Strict Follow-Trend (Buy Uptrend / Sell Downtrend)
+input bool            InpRequireD1NonConflict = true;       // Block Entries Opposing Confirmed D1 Macro Trend
 input bool            InpAllowCounterAtKey   = false;       // Allow Counter-Trend Only at W1/D1 Key Level
 input bool            InpEnableRbsSbrBase    = true;        // Enable RBS/SBR + Base (RBR/DBD/DBR/RBD)
 input bool            InpEnableSwapFlip      = true;        // Enable Swap Zone & Valid Flip Pullback
 input bool            InpEnableKeySnrReject  = true;        // Enable Significant Valid SNR / Key Level Rejection
 input bool            InpEnableFakeoutSweep  = true;        // Enable Fakeout / Liquidity Sweep Reversal
 input bool            InpEnableTrendlineSnr  = true;        // Enable Trendline Power + SNR Confluence
-input int             InpMinConfluenceScore  = 7;           // Minimum Confluence Score to Enter (Recommended 6-9)
+input int             InpMinConfluenceScore  = 6;           // Minimum Confluence Score to Enter (Recommended 6-8)
+input bool            InpUseSessionFilter    = true;        // Trade Active London/NY Session Only (Avoid Rollover)
+input int             InpSessionStartUtc     = 6;           // Session Start Hour (UTC, Exness Server = UTC+0)
+input int             InpSessionEndUtc       = 17;          // Session End Hour Inclusive (UTC)
 
 input group "4. Exness Risk & Exit Management"
 input ENUM_LOT_MODE   InpLotMode             = LOT_RISK_PERCENT; // Lot Sizing Mode
 input double          InpRiskPercent         = 1.0;         // Risk % Per Trade (when Risk Percent mode)
+input double          InpMaxActualRiskPct    = 3.0;         // Max Real Risk % After Min-Lot Clamp (0 = Off)
 input double          InpFixedLot            = 0.01;        // Fixed Lot Size (when Fixed mode)
-input double          InpMinRR               = 1.8;         // Minimum Risk:Reward to Opposing SNR
-input double          InpDefaultRR           = 2.5;         // Target R:R When Opposing SNR Is Far
-input double          InpSlBufferFactor      = 0.30;        // SL Buffer Beyond Zone/Wick (x Avg Range)
+input double          InpMinRR               = 1.6;         // Minimum Risk:Reward to Opposing SNR
+input double          InpDefaultRR           = 2.2;         // Target R:R When Opposing SNR Is Far
+input double          InpSlBufferFactor      = 0.25;        // SL Buffer Beyond Zone/Wick (x Avg Range)
 input double          InpMaxSpreadPoints     = 0.0;         // Max Spread Points (0 = Auto Exness Gold/Forex)
 input double          InpDailyMaxLossPct     = 3.0;         // Daily Max Loss % Circuit Breaker (0 = Off)
 input int             InpMaxOpenSymbol       = 1;           // Max Concurrent Positions This Symbol
@@ -58,8 +63,10 @@ input bool            InpUsePartialTp        = true;        // Enable Partial Ta
 input double          InpPartialTpRR         = 1.5;         // Partial TP Trigger (R Multiple)
 input double          InpPartialClosePct     = 50.0;        // % of Position Closed at Partial TP
 input bool            InpUseBreakeven        = true;        // Enable Breakeven Stop
-input double          InpBreakevenTriggerRR  = 1.0;         // Breakeven Trigger (R Multiple)
-input double          InpBreakevenLockPoints = 10.0;        // Profit Lock Above/Below Entry (Points)
+input double          InpBreakevenTriggerRR  = 0.80;        // Breakeven Trigger (R Multiple)
+input double          InpBreakevenLockPoints = 25.0;        // Profit Lock Above/Below Entry (Points)
+input double          InpStepLockTriggerRR   = 1.25;        // Step-Lock Profit Trigger (R Multiple, 0 = Off)
+input double          InpStepLockProfitRR    = 0.40;        // Profit Locked at Step-Lock Trigger (R Multiple)
 input bool            InpUseStructTrailing   = true;        // Pure Price Action HL/LH Structure Trailing
 input double          InpTrailingBufFactor   = 0.25;        // Structure Trailing Buffer (x Avg Range)
 
@@ -135,6 +142,7 @@ void PopulateConfig()
    g_cfg.maxPullbackRetests = InpMaxPullbackRetests;
 
    g_cfg.followTrendOnly            = InpFollowTrendOnly;
+   g_cfg.requireD1NonConflict       = InpRequireD1NonConflict;
    g_cfg.allowCounterTrendAtKeyLevel = InpAllowCounterAtKey;
    g_cfg.enableRbsSbrBase           = InpEnableRbsSbrBase;
    g_cfg.enableSwapFlip             = InpEnableSwapFlip;
@@ -142,9 +150,13 @@ void PopulateConfig()
    g_cfg.enableFakeoutSweep         = InpEnableFakeoutSweep;
    g_cfg.enableTrendlineSnr         = InpEnableTrendlineSnr;
    g_cfg.minConfluenceScore         = InpMinConfluenceScore;
+   g_cfg.useSessionFilter           = InpUseSessionFilter;
+   g_cfg.sessionStartHourUtc        = InpSessionStartUtc;
+   g_cfg.sessionEndHourUtc          = InpSessionEndUtc;
 
    g_cfg.lotMode             = InpLotMode;
    g_cfg.riskPercent         = InpRiskPercent;
+   g_cfg.maxActualRiskPct    = InpMaxActualRiskPct;
    g_cfg.fixedLot            = InpFixedLot;
    g_cfg.minRR               = InpMinRR;
    g_cfg.defaultRR           = InpDefaultRR;
@@ -160,6 +172,8 @@ void PopulateConfig()
    g_cfg.useBreakeven         = InpUseBreakeven;
    g_cfg.breakevenTriggerRR   = InpBreakevenTriggerRR;
    g_cfg.breakevenLockPoints  = InpBreakevenLockPoints;
+   g_cfg.stepLockTriggerRR    = InpStepLockTriggerRR;
+   g_cfg.stepLockProfitRR     = InpStepLockProfitRR;
    g_cfg.useStructureTrailing = InpUseStructTrailing;
    g_cfg.trailingBufferFactor = InpTrailingBufFactor;
 

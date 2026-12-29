@@ -281,22 +281,6 @@ def fetch_investing(days_back: int = 1, days_ahead: int = 7) -> Tuple[List[NewsI
         "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
     }
 
-    # Prefer cloudscraper if user installed it, otherwise use standard urllib.
-    try:
-        import cloudscraper  # type: ignore
-
-        scraper = cloudscraper.create_scraper()
-        resp = scraper.post(INV_AJAX_URL, headers=headers, data=form_pairs, timeout=20)
-        if resp.status_code == 200:
-            payload = resp.json()
-            items = parse_investing_html(payload.get("data", ""))
-            return items, f"Investing live/cloudscraper ({len(items)} events)"
-        return [], f"Investing HTTP {resp.status_code} via cloudscraper"
-    except ImportError:
-        pass
-    except Exception as exc:
-        return [], f"Investing cloudscraper error: {exc}"
-
     encoded = urllib.parse.urlencode(form_pairs).encode("utf-8")
     req = urllib.request.Request(INV_AJAX_URL, data=encoded, headers=headers, method="POST")
     try:
@@ -306,7 +290,7 @@ def fetch_investing(days_back: int = 1, days_ahead: int = 7) -> Tuple[List[NewsI
             items = parse_investing_html(payload.get("data", ""))
             return items, f"Investing live ({len(items)} events)"
     except urllib.error.HTTPError as exc:
-        hint = " (Cloudflare active; optional: pip install cloudscraper)" if exc.code == 403 else ""
+        hint = " (blocked by Cloudflare WAF on VPS/automated HTTP; FF + MT5 Calendar stay active)" if exc.code == 403 else ""
         return [], f"Investing HTTP {exc.code}{hint}"
     except Exception as exc:
         return [], f"Investing error: {exc}"
@@ -323,10 +307,12 @@ def merge_events(events: List[NewsItem]) -> List[NewsItem]:
                 continue
             t1 = existing.title.lower()
             t2 = ev.title.lower()
-            if t1 == t2 or t1 in t2 or t2 in t1 or existing.timestamp_utc == ev.timestamp_utc:
+            same_title = (t1 == t2 or t1 in t2 or t2 in t1)
+            same_source = ev.source in existing.source.split("+")
+            if same_title or (not same_source and existing.timestamp_utc == ev.timestamp_utc):
                 if impact_rank(ev.impact) > impact_rank(existing.impact):
                     existing.impact = ev.impact
-                if ev.source not in existing.source.split("+"):
+                if not same_source:
                     existing.source = f"{existing.source}+{ev.source}"
                 if ev.actual and not existing.actual:
                     existing.actual = ev.actual
@@ -362,10 +348,13 @@ def detect_mt5_common_csv() -> Optional[Path]:
     return common_dir / "PriceActionXAU" / "news_unified.csv"
 
 
-def run_once(workspace_dir: Path, custom_output: Optional[Path]) -> int:
+def run_once(workspace_dir: Path, custom_output: Optional[Path], with_investing: bool) -> int:
     cache_path = workspace_dir / "data" / "ff_cache.json"
     ff_items, ff_msg = fetch_forexfactory(cache_path)
-    inv_items, inv_msg = fetch_investing()
+    if with_investing:
+        inv_items, inv_msg = fetch_investing()
+    else:
+        inv_items, inv_msg = [], "Investing skipped (use --with-investing to enable)"
 
     combined = merge_events(ff_items + inv_items)
     now_str = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
@@ -404,6 +393,14 @@ def run_self_test(workspace_dir: Path) -> int:
                 "previous": "150K",
             },
             {
+                "title": "Unemployment Rate",
+                "country": "USD",
+                "date": "2026-12-04T08:30:00-05:00",
+                "impact": "High",
+                "forecast": "4.1%",
+                "previous": "4.2%",
+            },
+            {
                 "title": "Core CPI m/m",
                 "country": "USD",
                 "date": "2026-12-10T08:30:00-05:00",
@@ -433,11 +430,12 @@ def run_self_test(workspace_dir: Path) -> int:
     inv_items = parse_investing_html(sample_inv)
     merged = merge_events(ff_items + inv_items)
 
-    assert len(ff_items) == 2, f"Expected 2 FF items, got {len(ff_items)}"
+    assert len(ff_items) == 3, f"Expected 3 FF items, got {len(ff_items)}"
     assert len(inv_items) == 1, f"Expected 1 INV item, got {len(inv_items)}"
-    assert len(merged) == 2, f"Expected deduplicated 2 items, got {len(merged)}"
-    assert merged[0].source == "FF+INV", f"Expected FF+INV merge, got {merged[0].source}"
-    assert merged[0].actual == "210K", f"Expected actual 210K from Investing, got {merged[0].actual}"
+    assert len(merged) == 3, f"Expected 3 distinct events (NFP+Unemployment kept separate), got {len(merged)}"
+    nfp = [m for m in merged if "Non-Farm" in m.title][0]
+    assert nfp.source == "FF+INV", f"Expected FF+INV merge, got {nfp.source}"
+    assert nfp.actual == "210K", f"Expected actual 210K from Investing, got {nfp.actual}"
 
     test_csv = workspace_dir / "data" / "news_selftest.csv"
     write_unified_csv(test_csv, merged)
@@ -454,6 +452,7 @@ def main() -> int:
     parser.add_argument("--loop", action="store_true", help="Keep refreshing on a schedule.")
     parser.add_argument("--interval", type=int, default=60, help="Refresh interval in minutes (minimum 30).")
     parser.add_argument("--output", type=str, default="", help="Optional extra CSV output path.")
+    parser.add_argument("--with-investing", action="store_true", help="Also query Investing.com (may return HTTP 403 on VPS IPs).")
     parser.add_argument("--self-test", action="store_true", help="Run offline parser and merge unit tests.")
     args = parser.parse_args()
 
@@ -468,7 +467,7 @@ def main() -> int:
         print(f"PriceActionXAU News Sync started (interval={interval_min}m). Press Ctrl+C to stop.")
         while True:
             try:
-                run_once(workspace_dir, custom_out)
+                run_once(workspace_dir, custom_out, args.with_investing)
             except KeyboardInterrupt:
                 print("Stopped by user.")
                 return 0
@@ -476,7 +475,7 @@ def main() -> int:
                 print(f"Unexpected sync error: {exc}")
             time.sleep(interval_min * 60)
     else:
-        return run_once(workspace_dir, custom_out)
+        return run_once(workspace_dir, custom_out, args.with_investing)
 
 
 if __name__ == "__main__":

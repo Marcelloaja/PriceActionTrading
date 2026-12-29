@@ -16,7 +16,9 @@ private:
    SEaConfig m_cfg;
 
    bool      HasReversalConfirmation(const ENUM_TREND_DIR dir, const MqlRates &rates[], const double avgRange, bool &isEngulf, bool &isPin) const;
-   bool      BuildRiskReward(const ENUM_TREND_DIR dir, const double slAnchor, const double avgRange, const CSnrEngine &snr, double &outEntry, double &outSl, double &outTp, double &outRR) const;
+   bool      IsCloseNearZone(const ENUM_TREND_DIR dir, const double barClose, const double zLow, const double zHigh, const double avgRange) const;
+   bool      IsCounterImpulseTrap(const ENUM_TREND_DIR dir, const MqlRates &rates[], const SStructureSnapshot &entryH1, const double avgRange) const;
+   bool      BuildRiskReward(const ENUM_TREND_DIR dir, const double slAnchor, const double avgRange, const MqlRates &rates[], const SStructureSnapshot &entryH1, const CSnrEngine &snr, double &outEntry, double &outSl, double &outTp, double &outRR) const;
    bool      CheckTrendPermission(const ENUM_TREND_DIR dir, const SStructureSnapshot &macroSnap, const SStructureSnapshot &structSnap, const bool atKeyLevel, bool &isCounterTrend) const;
 
 public:
@@ -50,17 +52,79 @@ bool CSignalEngine::HasReversalConfirmation(const ENUM_TREND_DIR dir, const MqlR
    isPin = false;
    int oppShift = -1;
 
+   double range = PA_Range(rates[1]);
+   if(range <= 0.0)
+      return false;
+
+   // Reject oversized climax/exhaustion candles that force wide stops and chase late moves.
+   if(avgRange > 0.0 && range > avgRange * 2.15)
+      return false;
+
    if(dir == TREND_BULL)
      {
+      if(!PA_IsBullish(rates[1]))
+         return false;
+      double closePos = (rates[1].close - rates[1].low) / range;
+      if(closePos < 0.55)
+         return false;
       isEngulf = PA_IsBullishEngulfingMulti(rates, 1, m_cfg.maxEngulfBars, oppShift);
       isPin    = PA_IsBullishPinBar(rates[1], avgRange);
       return (isEngulf || isPin);
      }
    if(dir == TREND_BEAR)
      {
+      if(!PA_IsBearish(rates[1]))
+         return false;
+      double closePos = (rates[1].high - rates[1].close) / range;
+      if(closePos < 0.55)
+         return false;
       isEngulf = PA_IsBearishEngulfingMulti(rates, 1, m_cfg.maxEngulfBars, oppShift);
       isPin    = PA_IsBearishPinBar(rates[1], avgRange);
       return (isEngulf || isPin);
+     }
+   return false;
+  }
+
+// Prevent chasing moves that already closed far away from the SNR or Base zone.
+bool CSignalEngine::IsCloseNearZone(const ENUM_TREND_DIR dir, const double barClose, const double zLow, const double zHigh, const double avgRange) const
+  {
+   double maxAway = avgRange * 1.05;
+   if(dir == TREND_BULL)
+      return (barClose >= zLow && (barClose - zHigh) <= maxAway);
+   if(dir == TREND_BEAR)
+      return (barClose <= zHigh && (zLow - barClose) <= maxAway);
+   return false;
+  }
+
+// Block entries directly against a screaming opposing H1 impulsive breakout wave.
+bool CSignalEngine::IsCounterImpulseTrap(const ENUM_TREND_DIR dir, const MqlRates &rates[], const SStructureSnapshot &entryH1, const double avgRange) const
+  {
+   if(ArraySize(rates) < 8 || avgRange <= 0.0)
+      return false;
+
+   if(dir == TREND_BEAR)
+     {
+      double rally3 = rates[2].close - rates[5].open;
+      int bullBars = 0;
+      for(int k = 2; k <= 5; k++)
+         if(PA_IsBullish(rates[k])) bullBars++;
+
+      bool strongH1Rally = (rally3 >= avgRange * 2.6 && bullBars >= 3);
+      bool h1BullBreak = (entryH1.trend == TREND_BULL && entryH1.hasRecentBos);
+      if(strongH1Rally && (h1BullBreak || rates[1].close > rates[2].low))
+         return true;
+     }
+   else if(dir == TREND_BULL)
+     {
+      double drop3 = rates[5].open - rates[2].close;
+      int bearBars = 0;
+      for(int k = 2; k <= 5; k++)
+         if(PA_IsBearish(rates[k])) bearBars++;
+
+      bool strongH1Drop = (drop3 >= avgRange * 2.6 && bearBars >= 3);
+      bool h1BearBreak = (entryH1.trend == TREND_BEAR && entryH1.hasRecentBos);
+      if(strongH1Drop && (h1BearBreak || rates[1].close < rates[2].high))
+         return true;
      }
    return false;
   }
@@ -69,13 +133,19 @@ bool CSignalEngine::CheckTrendPermission(const ENUM_TREND_DIR dir, const SStruct
   {
    isCounterTrend = false;
 
+   // Block follow-trend entries that fight an established opposing D1 macro trend.
+   if(m_cfg.followTrendOnly && m_cfg.requireD1NonConflict && macroSnap.trend != TREND_NONE && macroSnap.trend != dir)
+     {
+      isCounterTrend = true;
+      return (m_cfg.allowCounterTrendAtKeyLevel && atKeyLevel);
+     }
+
    // Primary trend follows H4 structure; when H4 is ranging, defer to D1 macro trend.
    ENUM_TREND_DIR activeTrend = (structSnap.trend != TREND_NONE) ? structSnap.trend : macroSnap.trend;
 
    if(activeTrend == dir)
       return true;
 
-   // Avoid trading directly against opposing D1 trend if H4 has no clear trend.
    if(activeTrend == TREND_NONE)
       return atKeyLevel;
 
@@ -86,8 +156,8 @@ bool CSignalEngine::CheckTrendPermission(const ENUM_TREND_DIR dir, const SStruct
    return true;
   }
 
-// Compute structural SL beyond zone/wick and structural TP at next opposing Significant SNR with R:R check.
-bool CSignalEngine::BuildRiskReward(const ENUM_TREND_DIR dir, const double slAnchor, const double avgRange, const CSnrEngine &snr, double &outEntry, double &outSl, double &outTp, double &outRR) const
+// Compute tight structural SL beyond rejection wick/zone and verify room before opposing SNR and H1 swings.
+bool CSignalEngine::BuildRiskReward(const ENUM_TREND_DIR dir, const double slAnchor, const double avgRange, const MqlRates &rates[], const SStructureSnapshot &entryH1, const CSnrEngine &snr, double &outEntry, double &outSl, double &outTp, double &outRR) const
   {
    double ask = SymbolInfoDouble(m_symbol, SYMBOL_ASK);
    double bid = SymbolInfoDouble(m_symbol, SYMBOL_BID);
@@ -99,15 +169,25 @@ bool CSignalEngine::BuildRiskReward(const ENUM_TREND_DIR dir, const double slAnc
    double buffer = avgRange * m_cfg.slBufferFactor;
    outEntry = (dir == TREND_BULL) ? ask : bid;
 
+   // Anchor SL tightly to the rejection swing so wide merged zones never bloat SL distance.
+   double candleExtreme = (dir == TREND_BULL)
+                          ? MathMin(rates[1].low, rates[2].low)
+                          : MathMax(rates[1].high, rates[2].high);
+   double boundedAnchor = slAnchor;
+   if(dir == TREND_BULL && (candleExtreme - slAnchor) > avgRange * 0.85)
+      boundedAnchor = candleExtreme;
+   if(dir == TREND_BEAR && (slAnchor - candleExtreme) > avgRange * 0.85)
+      boundedAnchor = candleExtreme;
+
    if(dir == TREND_BULL)
      {
-      outSl = slAnchor - buffer;
+      outSl = boundedAnchor - buffer;
       if(outEntry - outSl < minStopDist)
          outSl = outEntry - minStopDist;
      }
    else
      {
-      outSl = slAnchor + buffer + spread;
+      outSl = boundedAnchor + buffer + spread;
       if(outSl - outEntry < minStopDist)
          outSl = outEntry + minStopDist;
      }
@@ -116,9 +196,31 @@ bool CSignalEngine::BuildRiskReward(const ENUM_TREND_DIR dir, const double slAnc
    if(risk <= point * 10.0)
       return false;
 
-   // Guard against over-extended SL caused by news spikes or giant candles.
-   if(avgRange > 0.0 && risk > avgRange * 4.5)
+   // Cap SL at 2.2x H1 average range so single trades remain proportional to intraday swing targets.
+   if(avgRange > 0.0 && risk > avgRange * 2.2)
       return false;
+
+   // Block selling directly into a fresh H1 swing floor or buying directly into an H1 ceiling.
+   double localLow = DBL_MAX;
+   double localHigh = 0.0;
+   int localBars = MathMin(24, ArraySize(rates) - 1);
+   for(int k = 2; k <= localBars; k++)
+     {
+      if(rates[k].low < localLow)   localLow = rates[k].low;
+      if(rates[k].high > localHigh) localHigh = rates[k].high;
+     }
+   if(dir == TREND_BEAR)
+     {
+      double floorRef = (entryH1.lastLow > 0.0 && entryH1.lastLow < outEntry) ? MathMax(entryH1.lastLow, localLow) : localLow;
+      if(floorRef < outEntry && (outEntry - floorRef) < risk * 1.25)
+         return false;
+     }
+   else
+     {
+      double ceilRef = (entryH1.lastHigh > 0.0 && entryH1.lastHigh > outEntry) ? MathMin(entryH1.lastHigh, localHigh) : localHigh;
+      if(ceilRef > outEntry && (ceilRef - outEntry) < risk * 1.25)
+         return false;
+     }
 
    double defaultTp = (dir == TREND_BULL) ? (outEntry + risk * m_cfg.defaultRR) : (outEntry - risk * m_cfg.defaultRR);
    outTp = defaultTp;
@@ -129,13 +231,12 @@ bool CSignalEngine::BuildRiskReward(const ENUM_TREND_DIR dir, const double slAnc
       double oppTarget = (dir == TREND_BULL) ? (opposing.priceLow - buffer * 0.25) : (opposing.priceHigh + buffer * 0.25);
       double distToOpp = (dir == TREND_BULL) ? (oppTarget - outEntry) : (outEntry - oppTarget);
 
-      // Skip entries directly into a nearby opposing Significant SNR if room is below minimum R:R.
       if(distToOpp < risk * m_cfg.minRR)
          return false;
 
       if(distToOpp < risk * m_cfg.defaultRR)
          outTp = oppTarget;
-      else if(distToOpp <= risk * (m_cfg.defaultRR + 1.5))
+      else if(distToOpp <= risk * (m_cfg.defaultRR + 1.0))
          outTp = oppTarget;
      }
 
@@ -165,6 +266,9 @@ bool CSignalEngine::Evaluate(const SStructureSnapshot &macroD1,
    ZeroMemory(outSetup);
 
    if(news.status == NEWS_BLOCKED_BEFORE || news.status == NEWS_BLOCKED_AFTER)
+      return false;
+
+   if(m_cfg.useSessionFilter && !PA_IsWithinSessionUtc(m_cfg.brokerUtcOffsetFallback, m_cfg.sessionStartHourUtc, m_cfg.sessionEndHourUtc))
       return false;
 
    MqlRates rates[];
@@ -202,6 +306,7 @@ bool CSignalEngine::Evaluate(const SStructureSnapshot &macroD1,
       bool isEngulf = false;
       bool isPin = false;
       bool hasConfirm = HasReversalConfirmation(dir, rates, avgRange, isEngulf, isPin);
+      bool counterImpulse = IsCounterImpulseTrap(dir, rates, entryH1, avgRange);
 
       // Candidate 1 & 2: RBS/SBR + Base (RBR/DBD/DBR/RBD) or Swap/Flip Zone pullback.
       SSnrZone pbZone;
@@ -209,66 +314,69 @@ bool CSignalEngine::Evaluate(const SStructureSnapshot &macroD1,
       SBaseZone activeBase;
       bool hasBase = advSnr.FindActiveBaseAtPrice(dir, rates[1].low, rates[1].high, zoneTol, activeBase);
 
-      if(hasConfirm && (hasPbZone || hasBase))
+      if(hasConfirm && !counterImpulse && (hasPbZone || hasBase))
         {
-         bool atKey = hasPbZone ? (pbZone.isKeyLevel || pbZone.isSwapZone) : activeBase.alignsWithSnr;
-         bool isCounter = false;
-         if(CheckTrendPermission(dir, macroD1, structH4, atKey, isCounter))
+         double zLowCheck  = hasPbZone ? pbZone.priceLow  : activeBase.priceLow;
+         double zHighCheck = hasPbZone ? pbZone.priceHigh : activeBase.priceHigh;
+         if(IsCloseNearZone(dir, rates[1].close, zLowCheck, zHighCheck, avgRange))
            {
-            ENUM_SETUP_TYPE sType = SETUP_NONE;
-            ENUM_BASE_PATTERN bPat = hasBase ? activeBase.pattern : (hasPbZone ? pbZone.basePattern : BASE_NONE);
-
-            if(m_cfg.enableRbsSbrBase && bPat != BASE_NONE)
-               sType = SETUP_RBS_SBR_BASE;
-            else if(m_cfg.enableSwapFlip && hasPbZone && (pbZone.isSwapZone || pbZone.isValidFlip))
-               sType = SETUP_SWAP_FLIP;
-
-            if(sType != SETUP_NONE)
+            bool atKey = hasPbZone ? (pbZone.isKeyLevel || pbZone.isSwapZone) : activeBase.alignsWithSnr;
+            bool isCounter = false;
+            if(CheckTrendPermission(dir, macroD1, structH4, atKey, isCounter))
               {
-               int score = 0;
-               if(!isCounter) score += 2;
-               if(macroD1.trend == dir) score += 1;
-               if(entryH1.trend == dir || entryH1.hasRecentBos || entryH1.hasRecentChoch) score += 1;
-               if(isEngulf) score += 2; else if(isPin) score += 1;
-               if(bPat != BASE_NONE) score += 2;
-               if(hasPbZone && pbZone.isSwapZone) score += 2;
-               if(hasPbZone && pbZone.isKeyLevel) score += 2;
-               if(hasPbZone && pbZone.isValidEngulfSnr) score += 1;
+               ENUM_SETUP_TYPE sType = SETUP_NONE;
+               ENUM_BASE_PATTERN bPat = hasBase ? activeBase.pattern : (hasPbZone ? pbZone.basePattern : BASE_NONE);
 
-               STrendline tl;
-               if(trendline.IsTouchingTrendline(dir, rates[1].low, rates[1].high, rates[1].close, zoneTol * 1.2, tl))
-                  score += 2;
-               if(hasFakeout && fakeSig.direction == dir)
-                  score += 2;
-               if(isPostNews)
-                  score += 1;
+               if(m_cfg.enableRbsSbrBase && bPat != BASE_NONE)
+                  sType = SETUP_RBS_SBR_BASE;
+               else if(m_cfg.enableSwapFlip && hasPbZone && (pbZone.isSwapZone || pbZone.isValidFlip))
+                  sType = SETUP_SWAP_FLIP;
 
-               int reqScore = m_cfg.minConfluenceScore + (isCounter ? 2 : 0);
-               if(score >= reqScore && score > bestScore)
+               if(sType != SETUP_NONE)
                  {
-                  double zLow  = hasPbZone ? pbZone.priceLow  : activeBase.priceLow;
-                  double zHigh = hasPbZone ? pbZone.priceHigh : activeBase.priceHigh;
-                  double slAnchor = (dir == TREND_BULL) ? MathMin(rates[1].low, zLow) : MathMax(rates[1].high, zHigh);
+                  int score = 0;
+                  if(!isCounter) score += 2;
+                  if(macroD1.trend == dir) score += 1;
+                  if(entryH1.trend == dir || entryH1.hasRecentBos || entryH1.hasRecentChoch) score += 1;
+                  if(isEngulf) score += 2; else if(isPin) score += 1;
+                  if(bPat != BASE_NONE) score += 2;
+                  if(hasPbZone && pbZone.isSwapZone) score += 2;
+                  if(hasPbZone && pbZone.isKeyLevel) score += 2;
+                  if(hasPbZone && pbZone.isValidEngulfSnr) score += 1;
 
-                  double ent = 0.0, sl = 0.0, tp = 0.0, rr = 0.0;
-                  if(BuildRiskReward(dir, slAnchor, avgRange, snr, ent, sl, tp, rr))
+                  STrendline tl;
+                  if(trendline.IsTouchingTrendline(dir, rates[1].low, rates[1].high, rates[1].close, zoneTol * 1.2, tl))
+                     score += 2;
+                  if(hasFakeout && fakeSig.direction == dir)
+                     score += 2;
+                  if(isPostNews)
+                     score += 1;
+
+                  int reqScore = m_cfg.minConfluenceScore + (isCounter ? 2 : 0);
+                  if(score >= reqScore && score > bestScore)
                     {
-                     bestScore = score;
-                     best.valid = true;
-                     best.direction = dir;
-                     best.setupType = sType;
-                     best.basePattern = bPat;
-                     best.confluenceScore = score;
-                     best.entryPrice = ent;
-                     best.stopLoss = sl;
-                     best.takeProfit = tp;
-                     best.rrRatio = rr;
-                     best.zoneLow = zLow;
-                     best.zoneHigh = zHigh;
-                     best.signalBarTime = rates[1].time;
-                     best.isCounterTrend = isCounter;
-                     best.postNewsSetup = isPostNews;
-                     best.summary = PA_SetupToString(sType) + " [" + PA_BaseToString(bPat) + "] Score=" + IntegerToString(score);
+                     double slAnchor = (dir == TREND_BULL) ? MathMin(rates[1].low, zLowCheck) : MathMax(rates[1].high, zHighCheck);
+
+                     double ent = 0.0, sl = 0.0, tp = 0.0, rr = 0.0;
+                     if(BuildRiskReward(dir, slAnchor, avgRange, rates, entryH1, snr, ent, sl, tp, rr))
+                       {
+                        bestScore = score;
+                        best.valid = true;
+                        best.direction = dir;
+                        best.setupType = sType;
+                        best.basePattern = bPat;
+                        best.confluenceScore = score;
+                        best.entryPrice = ent;
+                        best.stopLoss = sl;
+                        best.takeProfit = tp;
+                        best.rrRatio = rr;
+                        best.zoneLow = zLowCheck;
+                        best.zoneHigh = zHighCheck;
+                        best.signalBarTime = rates[1].time;
+                        best.isCounterTrend = isCounter;
+                        best.postNewsSetup = isPostNews;
+                        best.summary = PA_SetupToString(sType) + " [" + PA_BaseToString(bPat) + "] Score=" + IntegerToString(score);
+                       }
                     }
                  }
               }
@@ -276,7 +384,7 @@ bool CSignalEngine::Evaluate(const SStructureSnapshot &macroD1,
         }
 
       // Candidate 3: Fakeout (False Breakout / Liquidity Sweep) at Significant SNR or Key Level.
-      if(hasFakeout && fakeSig.direction == dir)
+      if(hasFakeout && fakeSig.direction == dir && PA_Range(rates[1]) <= avgRange * 2.3)
         {
          bool isCounter = false;
          if(CheckTrendPermission(dir, macroD1, structH4, fakeSig.atKeyLevel, isCounter))
@@ -296,7 +404,7 @@ bool CSignalEngine::Evaluate(const SStructureSnapshot &macroD1,
               {
                double slAnchor = fakeSig.sweepExtreme;
                double ent = 0.0, sl = 0.0, tp = 0.0, rr = 0.0;
-               if(BuildRiskReward(dir, slAnchor, avgRange, snr, ent, sl, tp, rr))
+               if(BuildRiskReward(dir, slAnchor, avgRange, rates, entryH1, snr, ent, sl, tp, rr))
                  {
                   bestScore = score;
                   best.valid = true;
@@ -321,9 +429,9 @@ bool CSignalEngine::Evaluate(const SStructureSnapshot &macroD1,
 
       // Candidate 4: Trendline Power + SNR Confluence Bounce.
       STrendline touchTl;
-      if(m_cfg.enableTrendlineSnr && hasConfirm && trendline.IsTouchingTrendline(dir, rates[1].low, rates[1].high, rates[1].close, zoneTol * 1.15, touchTl))
+      if(m_cfg.enableTrendlineSnr && hasConfirm && !counterImpulse && trendline.IsTouchingTrendline(dir, rates[1].low, rates[1].high, rates[1].close, zoneTol * 1.15, touchTl))
         {
-         if(touchTl.hasSnrConfluence)
+         if(touchTl.hasSnrConfluence && IsCloseNearZone(dir, rates[1].close, touchTl.projectedPrice - zoneTol, touchTl.projectedPrice + zoneTol, avgRange))
            {
             bool isCounter = false;
             if(CheckTrendPermission(dir, macroD1, structH4, true, isCounter))
@@ -340,7 +448,7 @@ bool CSignalEngine::Evaluate(const SStructureSnapshot &macroD1,
                  {
                   double slAnchor = (dir == TREND_BULL) ? MathMin(rates[1].low, touchTl.projectedPrice) : MathMax(rates[1].high, touchTl.projectedPrice);
                   double ent = 0.0, sl = 0.0, tp = 0.0, rr = 0.0;
-                  if(BuildRiskReward(dir, slAnchor, avgRange, snr, ent, sl, tp, rr))
+                  if(BuildRiskReward(dir, slAnchor, avgRange, rates, entryH1, snr, ent, sl, tp, rr))
                     {
                      bestScore = score;
                      best.valid = true;
@@ -365,7 +473,7 @@ bool CSignalEngine::Evaluate(const SStructureSnapshot &macroD1,
         }
 
       // Candidate 5: Significant Valid SNR / Key Level Rejection.
-      if(m_cfg.enableKeySnrRejection && hasConfirm)
+      if(m_cfg.enableKeySnrRejection && hasConfirm && !counterImpulse)
         {
          double touchRef = (dir == TREND_BULL) ? rates[1].low : rates[1].high;
          SSnrZone keyZone;
@@ -374,8 +482,9 @@ bool CSignalEngine::Evaluate(const SStructureSnapshot &macroD1,
             bool validTouch = (dir == TREND_BULL)
                               ? (rates[1].low <= keyZone.priceHigh + zoneTol && rates[1].close >= keyZone.priceLow)
                               : (rates[1].high >= keyZone.priceLow - zoneTol && rates[1].close <= keyZone.priceHigh);
+            bool nearClose = IsCloseNearZone(dir, rates[1].close, keyZone.priceLow, keyZone.priceHigh, avgRange);
             bool isCounter = false;
-            if(validTouch && CheckTrendPermission(dir, macroD1, structH4, keyZone.isKeyLevel, isCounter))
+            if(validTouch && nearClose && CheckTrendPermission(dir, macroD1, structH4, keyZone.isKeyLevel, isCounter))
               {
                int score = 2;
                if(!isCounter) score += 2;
@@ -391,7 +500,7 @@ bool CSignalEngine::Evaluate(const SStructureSnapshot &macroD1,
                  {
                   double slAnchor = (dir == TREND_BULL) ? MathMin(rates[1].low, keyZone.priceLow) : MathMax(rates[1].high, keyZone.priceHigh);
                   double ent = 0.0, sl = 0.0, tp = 0.0, rr = 0.0;
-                  if(BuildRiskReward(dir, slAnchor, avgRange, snr, ent, sl, tp, rr))
+                  if(BuildRiskReward(dir, slAnchor, avgRange, rates, entryH1, snr, ent, sl, tp, rr))
                     {
                      bestScore = score;
                      best.valid = true;

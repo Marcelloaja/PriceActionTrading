@@ -198,7 +198,9 @@ void CNewsEngine::AddOrMergeEvent(const SNewsEvent &ev)
       StringToLower(t1);
       StringToLower(t2);
       bool sameTitle = (t1 == t2 || StringFind(t1, t2) >= 0 || StringFind(t2, t1) >= 0);
-      if(!sameTitle && m_events[i].timeUtc != ev.timeUtc)
+      // Keep distinct simultaneous releases from the same provider separate (e.g. NFP + Unemployment Rate).
+      bool sameSource = (StringFind(m_events[i].source, ev.source) >= 0);
+      if(!sameTitle && (sameSource || m_events[i].timeUtc != ev.timeUtc))
          continue;
 
       if(ev.impact > m_events[i].impact)

@@ -36,10 +36,9 @@ $dstPresets = Join-Path $TargetTerminalDir "MQL5\Presets"
 
 New-Item -ItemType Directory -Force -Path $dstExperts, $dstInclude, $dstPresets | Out-Null
 
-Copy-Item (Join-Path $srcExperts "PriceActionXAU_EA.mq5") $dstExperts -Force
-$ex5Path = Join-Path $srcExperts "PriceActionXAU_EA.ex5"
-if (Test-Path $ex5Path) {
-    Copy-Item $ex5Path $dstExperts -Force
+Copy-Item (Join-Path $srcExperts "*.mq5") $dstExperts -Force
+Get-ChildItem (Join-Path $srcExperts "*.ex5") -ErrorAction SilentlyContinue | ForEach-Object {
+    Copy-Item $_.FullName $dstExperts -Force
 }
 Copy-Item (Join-Path $srcInclude "*.mqh") $dstInclude -Force
 Copy-Item (Join-Path $srcPresets "*.set") $dstPresets -Force
