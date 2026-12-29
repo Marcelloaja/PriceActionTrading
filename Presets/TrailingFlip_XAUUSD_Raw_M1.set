@@ -1,17 +1,28 @@
-; TrailingFlip Preset - Exness Raw/Zero XAUUSD (2-digit Gold, Spread ~10-15 pts) on M1
+; TrailingFlip v2 Preset - Exness Raw/Zero XAUUSD (2-digit Gold, Spread ~10-15 pts) on M1
+InpExecMode=0
+InpBiasTf=5
+InpUseChopFilter=true
+InpMinEfficiencyRatio=0.28
+InpEfficiencyBars=10
+InpMinVolatilityMult=1.80
 InpLotSize=0.01
 InpEntryPendingPts=45
-InpFlipTrailDistPts=60
-InpProfitTightTrailPts=35
-InpProfitTightTriggerPts=70
-InpTrailStepPts=5
-InpHardStopLossPts=200
+InpEntryRangeMult=0.50
+InpTrailStepPts=6
+InpInitialStopPts=120
+InpStopRangeMult=1.15
+InpBreakevenPts=75
+InpBreakevenLockPts=15
+InpTrailStartPts=90
+InpTrailDistPts=60
+InpTrailRangeMult=0.70
 InpHardTakeProfitPts=0
-InpFlipOnLoss=true
 InpMaxSpreadPoints=25
-InpMaxConsecLosses=3
+InpMinEntryGapSec=90
+InpMaxTradesPerHour=8
+InpMaxConsecLosses=2
 InpWhipsawCooldownMin=15
-InpDailyMaxLossPct=3.0
+InpDailyMaxLossPct=5.0
 InpDailyProfitTargetPct=0.0
 InpUseSessionFilter=true
 InpSessionStartUtc=7
