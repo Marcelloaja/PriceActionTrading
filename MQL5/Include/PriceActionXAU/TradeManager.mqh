@@ -12,6 +12,10 @@ private:
    SEaConfig m_cfg;
    datetime  m_dayStart;
    double    m_dayStartBalance;
+   datetime  m_journalStartTime;
+   ulong     m_lastJournalDeal;
+   int       m_lastOpenCount;
+   datetime  m_lastLossCloseTime;
 
    ENUM_ORDER_TYPE_FILLING ResolveFillingMode() const;
    double    NormalizeVolume(const double rawLot) const;
@@ -24,16 +28,21 @@ private:
    bool      IsPartialDone(const ulong ticket) const;
    void      MarkPartialDone(const ulong ticket) const;
    void      UpdateDailyBaseline();
+   void      LogClosedDealsToJournal();
+   bool      IsInSlCooldown() const;
 
 public:
              CTradeManager();
    void      Init(const string symbol, const SEaConfig &cfg);
    int       CountOpenPositions(const bool currentSymbolOnly) const;
+   int       CountPendingOrders(const bool currentSymbolOnly) const;
+   void      DeletePendingOrders() const;
    double    GetDailyPnLPercent();
    bool      IsSpreadAcceptable(double &outSpreadPts) const;
    bool      IsDailyDrawdownExceeded();
    bool      ExecuteSetup(const STradeSetup &setup);
    void      ManageOpenPositions(const CMarketStructure &entryStruct, const CMarketStructure &higherStruct, const CNewsEngine &news);
+   void      FlushJournal();
   };
 
 CTradeManager::CTradeManager()
@@ -41,12 +50,20 @@ CTradeManager::CTradeManager()
    m_symbol = "";
    m_dayStart = 0;
    m_dayStartBalance = 0.0;
+   m_journalStartTime = 0;
+   m_lastJournalDeal = 0;
+   m_lastOpenCount = 0;
+   m_lastLossCloseTime = 0;
   }
 
 void CTradeManager::Init(const string symbol, const SEaConfig &cfg)
   {
    m_symbol = symbol;
    m_cfg = cfg;
+   m_journalStartTime = TimeCurrent() - 60;
+   m_lastJournalDeal = 0;
+   m_lastOpenCount = 0;
+   m_lastLossCloseTime = 0;
    UpdateDailyBaseline();
   }
 
@@ -344,10 +361,19 @@ bool CTradeManager::ExecuteSetup(const STradeSetup &setup)
       return false;
      }
 
+   if(IsInSlCooldown())
+     {
+      Print("PriceActionXAU skipped: post-SL cooldown active.");
+      return false;
+     }
+
    if(CountOpenPositions(true) >= m_cfg.maxOpenTradesSymbol)
       return false;
    if(CountOpenPositions(false) >= m_cfg.maxOpenTradesTotal)
       return false;
+
+   if(m_cfg.entryExecMode == ENTRY_LIMIT_PULLBACK && CountPendingOrders(true) > 0)
+      DeletePendingOrders();
 
    double actualRiskPct = 0.0;
    double lot = CalculateLotSize(setup.entryPrice, setup.stopLoss, actualRiskPct);
@@ -358,9 +384,51 @@ bool CTradeManager::ExecuteSetup(const STradeSetup &setup)
       return false;
      }
 
+   string orderComment = StringSubstr("PA|" + setup.setupTag, 0, 31);
    MqlTradeRequest req;
    MqlTradeResult res;
    ZeroMemory(req);
+
+   if(m_cfg.entryExecMode == ENTRY_LIMIT_PULLBACK && setup.limitPrice > 0.0)
+     {
+      double ask = SymbolInfoDouble(m_symbol, SYMBOL_ASK);
+      double bid = SymbolInfoDouble(m_symbol, SYMBOL_BID);
+      double point = SymbolInfoDouble(m_symbol, SYMBOL_POINT);
+      int stopsPts = (int)SymbolInfoInteger(m_symbol, SYMBOL_TRADE_STOPS_LEVEL);
+      double minDist = MathMax((double)stopsPts * point, (ask - bid) * 1.5) + 5.0 * point;
+
+      if(setup.direction == TREND_BULL && setup.limitPrice > ask - minDist)
+         return false;
+      if(setup.direction == TREND_BEAR && setup.limitPrice < bid + minDist)
+         return false;
+
+      req.action       = TRADE_ACTION_PENDING;
+      req.symbol       = m_symbol;
+      req.volume       = lot;
+      req.type         = (setup.direction == TREND_BULL) ? ORDER_TYPE_BUY_LIMIT : ORDER_TYPE_SELL_LIMIT;
+      req.price        = setup.limitPrice;
+      req.sl           = setup.stopLoss;
+      req.tp           = setup.takeProfit;
+      req.deviation    = (ulong)m_cfg.slippagePoints;
+      req.magic        = m_cfg.magicNumber;
+      req.type_filling = ResolveFillingMode();
+      req.type_time    = ORDER_TIME_SPECIFIED;
+      req.expiration   = TimeCurrent() + PeriodSeconds(m_cfg.entryTf) * MathMax(1, m_cfg.limitExpiryBars);
+      req.comment      = orderComment;
+
+      if(!SendOrderWithRetry(req, res))
+         return false;
+
+      Print("PriceActionXAU Limit ", (setup.direction == TREND_BULL ? "BUY_LIMIT" : "SELL_LIMIT"),
+            " lot=", DoubleToString(lot, 2),
+            " price=", DoubleToString(setup.limitPrice, (int)SymbolInfoInteger(m_symbol, SYMBOL_DIGITS)),
+            " SL=", DoubleToString(setup.stopLoss, (int)SymbolInfoInteger(m_symbol, SYMBOL_DIGITS)),
+            " TP=", DoubleToString(setup.takeProfit, (int)SymbolInfoInteger(m_symbol, SYMBOL_DIGITS)),
+            " RR=1:", DoubleToString(setup.rrRatio, 2),
+            " | ", setup.setupTag);
+      return true;
+     }
+
    req.action       = TRADE_ACTION_DEAL;
    req.symbol       = m_symbol;
    req.volume       = lot;
@@ -370,7 +438,7 @@ bool CTradeManager::ExecuteSetup(const STradeSetup &setup)
    req.deviation    = (ulong)m_cfg.slippagePoints;
    req.magic        = m_cfg.magicNumber;
    req.type_filling = ResolveFillingMode();
-   req.comment      = StringSubstr("PAXAU " + PA_SetupToString(setup.setupType), 0, 31);
+   req.comment      = orderComment;
 
    if(!SendOrderWithRetry(req, res))
       return false;
@@ -417,8 +485,191 @@ bool CTradeManager::ExecuteSetup(const STradeSetup &setup)
    return true;
   }
 
+int CTradeManager::CountPendingOrders(const bool currentSymbolOnly) const
+  {
+   int count = 0;
+   int total = OrdersTotal();
+   for(int i = 0; i < total; i++)
+     {
+      ulong ticket = OrderGetTicket(i);
+      if(ticket == 0 || !OrderSelect(ticket))
+         continue;
+      if((ulong)OrderGetInteger(ORDER_MAGIC) != m_cfg.magicNumber)
+         continue;
+      if(currentSymbolOnly && OrderGetString(ORDER_SYMBOL) != m_symbol)
+         continue;
+      count++;
+     }
+   return count;
+  }
+
+void CTradeManager::DeletePendingOrders() const
+  {
+   int total = OrdersTotal();
+   for(int i = total - 1; i >= 0; i--)
+     {
+      ulong ticket = OrderGetTicket(i);
+      if(ticket == 0 || !OrderSelect(ticket))
+         continue;
+      if(OrderGetString(ORDER_SYMBOL) != m_symbol)
+         continue;
+      if((ulong)OrderGetInteger(ORDER_MAGIC) != m_cfg.magicNumber)
+         continue;
+
+      MqlTradeRequest req;
+      MqlTradeResult res;
+      ZeroMemory(req);
+      req.action = TRADE_ACTION_REMOVE;
+      req.order  = ticket;
+      req.symbol = m_symbol;
+      req.magic  = m_cfg.magicNumber;
+      SendOrderWithRetry(req, res);
+     }
+  }
+
+bool CTradeManager::IsInSlCooldown() const
+  {
+   if(m_cfg.slCooldownBars <= 0 || m_lastLossCloseTime <= 0)
+      return false;
+   long cooldownSec = (long)m_cfg.slCooldownBars * (long)PeriodSeconds(m_cfg.entryTf);
+   return ((long)(TimeCurrent() - m_lastLossCloseTime) < cooldownSec);
+  }
+
+// Update post-SL cooldown timestamp and append newly closed deals to Common\Files CSV.
+void CTradeManager::LogClosedDealsToJournal()
+  {
+   if(!HistorySelect(m_journalStartTime, TimeCurrent() + 60))
+      return;
+
+   ulong closedTickets[];
+   long  posIds[];
+   datetime closeTimes[];
+   double vols[];
+   double prices[];
+   double profits[];
+   double swaps[];
+   double comms[];
+   int found = 0;
+
+   int deals = HistoryDealsTotal();
+   for(int i = 0; i < deals; i++)
+     {
+      ulong t = HistoryDealGetTicket(i);
+      if(t == 0 || t <= m_lastJournalDeal)
+         continue;
+      if(HistoryDealGetString(t, DEAL_SYMBOL) != m_symbol)
+         continue;
+      if((ulong)HistoryDealGetInteger(t, DEAL_MAGIC) != m_cfg.magicNumber)
+         continue;
+      ENUM_DEAL_ENTRY entry = (ENUM_DEAL_ENTRY)HistoryDealGetInteger(t, DEAL_ENTRY);
+      if(entry != DEAL_ENTRY_OUT && entry != DEAL_ENTRY_INOUT && entry != DEAL_ENTRY_OUT_BY)
+         continue;
+
+      ArrayResize(closedTickets, found + 1);
+      ArrayResize(posIds, found + 1);
+      ArrayResize(closeTimes, found + 1);
+      ArrayResize(vols, found + 1);
+      ArrayResize(prices, found + 1);
+      ArrayResize(profits, found + 1);
+      ArrayResize(swaps, found + 1);
+      ArrayResize(comms, found + 1);
+
+      closedTickets[found] = t;
+      posIds[found]        = HistoryDealGetInteger(t, DEAL_POSITION_ID);
+      closeTimes[found]    = (datetime)HistoryDealGetInteger(t, DEAL_TIME);
+      vols[found]          = HistoryDealGetDouble(t, DEAL_VOLUME);
+      prices[found]        = HistoryDealGetDouble(t, DEAL_PRICE);
+      profits[found]       = HistoryDealGetDouble(t, DEAL_PROFIT);
+      swaps[found]         = HistoryDealGetDouble(t, DEAL_SWAP);
+      comms[found]         = HistoryDealGetDouble(t, DEAL_COMMISSION);
+      found++;
+     }
+
+   if(found == 0)
+      return;
+
+   for(int i = 0; i < found; i++)
+     {
+      double net = profits[i] + swaps[i] + comms[i];
+      if(net < 0.0 && closeTimes[i] > m_lastLossCloseTime)
+         m_lastLossCloseTime = closeTimes[i];
+     }
+
+   int handle = INVALID_HANDLE;
+   if(m_cfg.enableTradeJournal)
+     {
+      string path = (m_cfg.journalCsvPath == "") ? "PriceActionXAU\\trade_journal.csv" : m_cfg.journalCsvPath;
+      handle = FileOpen(path, FILE_READ | FILE_WRITE | FILE_TXT | FILE_ANSI | FILE_COMMON);
+      if(handle != INVALID_HANDLE)
+        {
+         if(FileSize(handle) == 0)
+            FileWriteString(handle, "close_time;symbol;tf;direction;setup_tag;volume;price;profit;swap;commission;net_pnl\r\n");
+         FileSeek(handle, 0, SEEK_END);
+        }
+     }
+
+   int digits = (int)SymbolInfoInteger(m_symbol, SYMBOL_DIGITS);
+   for(int i = 0; i < found; i++)
+     {
+      if(handle != INVALID_HANDLE)
+        {
+         string setupTag = "UNKNOWN";
+         string dirStr = "NA";
+         if(HistorySelectByPosition(posIds[i]))
+           {
+            int pDeals = HistoryDealsTotal();
+            for(int k = 0; k < pDeals; k++)
+              {
+               ulong pt = HistoryDealGetTicket(k);
+               if(pt == 0)
+                  continue;
+               if((ENUM_DEAL_ENTRY)HistoryDealGetInteger(pt, DEAL_ENTRY) == DEAL_ENTRY_IN)
+                 {
+                  string cmt = HistoryDealGetString(pt, DEAL_COMMENT);
+                  if(cmt != "")
+                     setupTag = cmt;
+                  ENUM_DEAL_TYPE dt = (ENUM_DEAL_TYPE)HistoryDealGetInteger(pt, DEAL_TYPE);
+                  dirStr = (dt == DEAL_TYPE_BUY) ? "BUY" : "SELL";
+                  break;
+                 }
+              }
+           }
+
+         double net = profits[i] + swaps[i] + comms[i];
+         string row = TimeToString(closeTimes[i], TIME_DATE | TIME_MINUTES) + ";"
+                    + m_symbol + ";"
+                    + PA_TfToString(m_cfg.entryTf) + ";"
+                    + dirStr + ";"
+                    + setupTag + ";"
+                    + DoubleToString(vols[i], 2) + ";"
+                    + DoubleToString(prices[i], digits) + ";"
+                    + DoubleToString(profits[i], 2) + ";"
+                    + DoubleToString(swaps[i], 2) + ";"
+                    + DoubleToString(comms[i], 2) + ";"
+                    + DoubleToString(net, 2) + "\r\n";
+         FileWriteString(handle, row);
+        }
+
+      if(closedTickets[i] > m_lastJournalDeal)
+         m_lastJournalDeal = closedTickets[i];
+     }
+
+   if(handle != INVALID_HANDLE)
+      FileClose(handle);
+  }
+
+void CTradeManager::FlushJournal()
+  {
+   LogClosedDealsToJournal();
+  }
+
 void CTradeManager::ManageOpenPositions(const CMarketStructure &entryStruct, const CMarketStructure &higherStruct, const CNewsEngine &news)
   {
+   int total = PositionsTotal();
+   if(total < m_lastOpenCount)
+      LogClosedDealsToJournal();
+   m_lastOpenCount = total;
+
    MqlRates rates[];
    ArraySetAsSeries(rates, true);
    int copied = CopyRates(m_symbol, m_cfg.entryTf, 0, 30, rates);
@@ -430,7 +681,6 @@ void CTradeManager::ManageOpenPositions(const CMarketStructure &entryStruct, con
    string newsReason = "";
    bool newsProtect = news.ShouldProtectPositions(newsReason);
 
-   int total = PositionsTotal();
    for(int i = total - 1; i >= 0; i--)
      {
       ulong ticket = PositionGetTicket(i);
@@ -457,24 +707,29 @@ void CTradeManager::ManageOpenPositions(const CMarketStructure &entryStruct, con
       double currentRR  = profitDist / initialRisk;
       double desiredSl  = curSl;
 
-      // Partial TP closes a configured slice once price hits partialTpRR and moves SL to breakeven.
+      // Floor raw partial volume without clamping 0.0 up to minLot, so 0.01 positions stay open as runners.
       if(m_cfg.usePartialTp && !IsPartialDone(ticket) && currentRR >= m_cfg.partialTpRR)
         {
-         double rawClose = curVol * (m_cfg.partialClosePct / 100.0);
-         double closeVol = NormalizeVolume(rawClose);
-         double remainVol = NormalizeVolume(curVol - closeVol);
-
-         if(closeVol >= minLot && remainVol >= minLot && stepLot > 0.0)
+         if(stepLot > 0.0 && curVol >= minLot * 2.0 - 1e-9)
            {
-            if(ClosePartialPosition(ticket, posType, closeVol))
+            double rawClose = curVol * (m_cfg.partialClosePct / 100.0);
+            double closeVol = NormalizeDouble(MathFloor((rawClose + 1e-9) / stepLot) * stepLot, 2);
+            double rawRemain = curVol - closeVol;
+
+            if(closeVol >= minLot - 1e-9 && rawRemain >= minLot - 1e-9)
               {
-               MarkPartialDone(ticket);
-               double beLock = m_cfg.breakevenLockPoints * point;
-               double bePrice = (posType == POSITION_TYPE_BUY) ? (openPrice + beLock) : (openPrice - beLock);
-               if((posType == POSITION_TYPE_BUY && (desiredSl <= 0.0 || bePrice > desiredSl)) ||
-                  (posType == POSITION_TYPE_SELL && (desiredSl <= 0.0 || bePrice < desiredSl)))
-                  desiredSl = bePrice;
+               if(ClosePartialPosition(ticket, posType, closeVol))
+                 {
+                  MarkPartialDone(ticket);
+                  double beLock = m_cfg.breakevenLockPoints * point;
+                  double bePrice = (posType == POSITION_TYPE_BUY) ? (openPrice + beLock) : (openPrice - beLock);
+                  if((posType == POSITION_TYPE_BUY && (desiredSl <= 0.0 || bePrice > desiredSl)) ||
+                     (posType == POSITION_TYPE_SELL && (desiredSl <= 0.0 || bePrice < desiredSl)))
+                     desiredSl = bePrice;
+                 }
               }
+            else
+               MarkPartialDone(ticket);
            }
          else
             MarkPartialDone(ticket);
@@ -524,6 +779,31 @@ void CTradeManager::ManageOpenPositions(const CMarketStructure &entryStruct, con
                if(candidateSl < openPrice && candidateSl > curPrice + avgRange * 0.25 && (desiredSl <= 0.0 || candidateSl < desiredSl))
                   desiredSl = candidateSl;
               }
+           }
+        }
+
+      // Pure OHLC candle trailing rides breakout trends tightly once profit exceeds candleTrailStartRR.
+      if(m_cfg.useCandleTrailing && currentRR >= m_cfg.candleTrailStartRR && avgRange > 0.0 && copied > m_cfg.candleTrailLookback + 1)
+        {
+         int lookback = MathMax(1, MathMin(5, m_cfg.candleTrailLookback));
+         double trailBuf = avgRange * m_cfg.trailingBufferFactor;
+         if(posType == POSITION_TYPE_BUY)
+           {
+            double lowestBar = rates[1].low;
+            for(int b = 2; b <= lookback; b++)
+               if(rates[b].low < lowestBar) lowestBar = rates[b].low;
+            double candSl = lowestBar - trailBuf;
+            if(candSl > openPrice && candSl < curPrice - avgRange * 0.20 && (desiredSl <= 0.0 || candSl > desiredSl))
+               desiredSl = candSl;
+           }
+         else
+           {
+            double highestBar = rates[1].high;
+            for(int b = 2; b <= lookback; b++)
+               if(rates[b].high > highestBar) highestBar = rates[b].high;
+            double candSl = highestBar + trailBuf;
+            if(candSl < openPrice && candSl > curPrice + avgRange * 0.20 && (desiredSl <= 0.0 || candSl < desiredSl))
+               desiredSl = candSl;
            }
         }
 

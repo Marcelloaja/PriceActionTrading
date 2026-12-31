@@ -18,7 +18,7 @@ private:
    bool      HasReversalConfirmation(const ENUM_TREND_DIR dir, const MqlRates &rates[], const double avgRange, bool &isEngulf, bool &isPin) const;
    bool      IsCloseNearZone(const ENUM_TREND_DIR dir, const double barClose, const double zLow, const double zHigh, const double avgRange) const;
    bool      IsCounterImpulseTrap(const ENUM_TREND_DIR dir, const MqlRates &rates[], const SStructureSnapshot &entryH1, const double avgRange) const;
-   bool      BuildRiskReward(const ENUM_TREND_DIR dir, const double slAnchor, const double avgRange, const MqlRates &rates[], const SStructureSnapshot &entryH1, const CSnrEngine &snr, double &outEntry, double &outSl, double &outTp, double &outRR) const;
+   bool      BuildRiskReward(const ENUM_TREND_DIR dir, const double slAnchor, const double avgRange, const MqlRates &rates[], const SStructureSnapshot &entryH1, const CSnrEngine &snr, const double zLow, const double zHigh, double &outEntry, double &outSl, double &outTp, double &outRR, double &outLimitPrice) const;
    bool      CheckTrendPermission(const ENUM_TREND_DIR dir, const SStructureSnapshot &macroSnap, const SStructureSnapshot &structSnap, const bool atKeyLevel, bool &isCounterTrend) const;
 
 public:
@@ -156,8 +156,8 @@ bool CSignalEngine::CheckTrendPermission(const ENUM_TREND_DIR dir, const SStruct
    return true;
   }
 
-// Compute tight structural SL beyond rejection wick/zone and verify room before opposing SNR and H1 swings.
-bool CSignalEngine::BuildRiskReward(const ENUM_TREND_DIR dir, const double slAnchor, const double avgRange, const MqlRates &rates[], const SStructureSnapshot &entryH1, const CSnrEngine &snr, double &outEntry, double &outSl, double &outTp, double &outRR) const
+// Compute tight structural SL beyond rejection wick/zone and target major opposing SNR or runner R:R.
+bool CSignalEngine::BuildRiskReward(const ENUM_TREND_DIR dir, const double slAnchor, const double avgRange, const MqlRates &rates[], const SStructureSnapshot &entryH1, const CSnrEngine &snr, const double zLow, const double zHigh, double &outEntry, double &outSl, double &outTp, double &outRR, double &outLimitPrice) const
   {
    double ask = SymbolInfoDouble(m_symbol, SYMBOL_ASK);
    double bid = SymbolInfoDouble(m_symbol, SYMBOL_BID);
@@ -168,6 +168,7 @@ bool CSignalEngine::BuildRiskReward(const ENUM_TREND_DIR dir, const double slAnc
 
    double buffer = avgRange * m_cfg.slBufferFactor;
    outEntry = (dir == TREND_BULL) ? ask : bid;
+   outLimitPrice = 0.0;
 
    // Anchor SL tightly to the rejection swing so wide merged zones never bloat SL distance.
    double candleExtreme = (dir == TREND_BULL)
@@ -178,6 +179,37 @@ bool CSignalEngine::BuildRiskReward(const ENUM_TREND_DIR dir, const double slAnc
       boundedAnchor = candleExtreme;
    if(dir == TREND_BEAR && (slAnchor - candleExtreme) > avgRange * 0.85)
       boundedAnchor = candleExtreme;
+
+   if(m_cfg.entryExecMode == ENTRY_LIMIT_PULLBACK)
+     {
+      double retrace = PA_Range(rates[1]) * (m_cfg.limitRetracePct / 100.0);
+      if(dir == TREND_BULL)
+        {
+         double rawLimit = rates[1].close - retrace;
+         double floorLim = MathMax(zLow + buffer * 0.25, boundedAnchor + minStopDist);
+         double ceilLim  = ask - minStopDist;
+         if(ceilLim > floorLim)
+           {
+            outLimitPrice = MathMax(floorLim, MathMin(ceilLim, rawLimit));
+            outEntry = outLimitPrice;
+           }
+         else
+            return false;
+        }
+      else
+        {
+         double rawLimit = rates[1].close + retrace;
+         double ceilLim  = MathMin(zHigh - buffer * 0.25, boundedAnchor - minStopDist);
+         double floorLim = bid + minStopDist;
+         if(ceilLim > floorLim)
+           {
+            outLimitPrice = MathMin(ceilLim, MathMax(floorLim, rawLimit));
+            outEntry = outLimitPrice;
+           }
+         else
+            return false;
+        }
+     }
 
    if(dir == TREND_BULL)
      {
@@ -196,11 +228,10 @@ bool CSignalEngine::BuildRiskReward(const ENUM_TREND_DIR dir, const double slAnc
    if(risk <= point * 10.0)
       return false;
 
-   // Cap SL at 2.2x H1 average range so single trades remain proportional to intraday swing targets.
-   if(avgRange > 0.0 && risk > avgRange * 2.2)
+   if(avgRange > 0.0 && risk > avgRange * 2.5)
       return false;
 
-   // Block selling directly into a fresh H1 swing floor or buying directly into an H1 ceiling.
+   // Avoid entering directly into a fresh nearby swing floor/ceiling without blocking valid trend runners.
    double localLow = DBL_MAX;
    double localHigh = 0.0;
    int localBars = MathMin(24, ArraySize(rates) - 1);
@@ -212,13 +243,13 @@ bool CSignalEngine::BuildRiskReward(const ENUM_TREND_DIR dir, const double slAnc
    if(dir == TREND_BEAR)
      {
       double floorRef = (entryH1.lastLow > 0.0 && entryH1.lastLow < outEntry) ? MathMax(entryH1.lastLow, localLow) : localLow;
-      if(floorRef < outEntry && (outEntry - floorRef) < risk * 1.25)
+      if(floorRef < outEntry && (outEntry - floorRef) < risk * 0.90)
          return false;
      }
    else
      {
       double ceilRef = (entryH1.lastHigh > 0.0 && entryH1.lastHigh > outEntry) ? MathMin(entryH1.lastHigh, localHigh) : localHigh;
-      if(ceilRef > outEntry && (ceilRef - outEntry) < risk * 1.25)
+      if(ceilRef > outEntry && (ceilRef - outEntry) < risk * 0.90)
          return false;
      }
 
@@ -226,7 +257,7 @@ bool CSignalEngine::BuildRiskReward(const ENUM_TREND_DIR dir, const double slAnc
    outTp = defaultTp;
 
    SSnrZone opposing;
-   if(snr.FindNearestOpposingZone(dir, outEntry, opposing))
+   if(snr.FindNearestOpposingZone(dir, outEntry, opposing, m_cfg.useMajorTpOnly))
      {
       double oppTarget = (dir == TREND_BULL) ? (opposing.priceLow - buffer * 0.25) : (opposing.priceHigh + buffer * 0.25);
       double distToOpp = (dir == TREND_BULL) ? (oppTarget - outEntry) : (outEntry - oppTarget);
@@ -234,15 +265,15 @@ bool CSignalEngine::BuildRiskReward(const ENUM_TREND_DIR dir, const double slAnc
       if(distToOpp < risk * m_cfg.minRR)
          return false;
 
-      if(distToOpp < risk * m_cfg.defaultRR)
-         outTp = oppTarget;
-      else if(distToOpp <= risk * (m_cfg.defaultRR + 1.0))
+      if(distToOpp <= risk * (m_cfg.defaultRR + 1.5))
          outTp = oppTarget;
      }
 
    outEntry = PA_NormalizePrice(m_symbol, outEntry);
-   outSl    = PA_NormalizePrice(m_symbol, outSl);
-   outTp    = PA_NormalizePrice(m_symbol, outTp);
+   if(outLimitPrice > 0.0)
+      outLimitPrice = PA_NormalizePrice(m_symbol, outLimitPrice);
+   outSl = PA_NormalizePrice(m_symbol, outSl);
+   outTp = PA_NormalizePrice(m_symbol, outTp);
 
    double finalRisk = MathAbs(outEntry - outSl);
    double finalReward = MathAbs(outTp - outEntry);
@@ -281,7 +312,7 @@ bool CSignalEngine::Evaluate(const SStructureSnapshot &macroD1,
    if(avgRange <= 0.0)
       return false;
 
-   double zoneTol = avgRange * 0.35;
+   double zoneTol = (m_cfg.entryTf < PERIOD_H1) ? (avgRange * 0.50) : (avgRange * 0.35);
    bool isPostNews = (news.status == NEWS_POST_OPPORTUNITY);
 
    SFakeoutSignal fakeSig;
@@ -357,8 +388,8 @@ bool CSignalEngine::Evaluate(const SStructureSnapshot &macroD1,
                     {
                      double slAnchor = (dir == TREND_BULL) ? MathMin(rates[1].low, zLowCheck) : MathMax(rates[1].high, zHighCheck);
 
-                     double ent = 0.0, sl = 0.0, tp = 0.0, rr = 0.0;
-                     if(BuildRiskReward(dir, slAnchor, avgRange, rates, entryH1, snr, ent, sl, tp, rr))
+                     double ent = 0.0, sl = 0.0, tp = 0.0, rr = 0.0, lim = 0.0;
+                     if(BuildRiskReward(dir, slAnchor, avgRange, rates, entryH1, snr, zLowCheck, zHighCheck, ent, sl, tp, rr, lim))
                        {
                         bestScore = score;
                         best.valid = true;
@@ -367,6 +398,7 @@ bool CSignalEngine::Evaluate(const SStructureSnapshot &macroD1,
                         best.basePattern = bPat;
                         best.confluenceScore = score;
                         best.entryPrice = ent;
+                        best.limitPrice = lim;
                         best.stopLoss = sl;
                         best.takeProfit = tp;
                         best.rrRatio = rr;
@@ -375,6 +407,7 @@ bool CSignalEngine::Evaluate(const SStructureSnapshot &macroD1,
                         best.signalBarTime = rates[1].time;
                         best.isCounterTrend = isCounter;
                         best.postNewsSetup = isPostNews;
+                        best.setupTag = PA_SetupShortCode(sType) + "|" + PA_BaseToString(bPat) + "|S" + IntegerToString(score);
                         best.summary = PA_SetupToString(sType) + " [" + PA_BaseToString(bPat) + "] Score=" + IntegerToString(score);
                        }
                     }
@@ -403,8 +436,10 @@ bool CSignalEngine::Evaluate(const SStructureSnapshot &macroD1,
             if(score >= reqScore && score > bestScore)
               {
                double slAnchor = fakeSig.sweepExtreme;
-               double ent = 0.0, sl = 0.0, tp = 0.0, rr = 0.0;
-               if(BuildRiskReward(dir, slAnchor, avgRange, rates, entryH1, snr, ent, sl, tp, rr))
+               double zLowF = MathMin(fakeSig.levelPrice, fakeSig.sweepExtreme);
+               double zHighF = MathMax(fakeSig.levelPrice, fakeSig.sweepExtreme);
+               double ent = 0.0, sl = 0.0, tp = 0.0, rr = 0.0, lim = 0.0;
+               if(BuildRiskReward(dir, slAnchor, avgRange, rates, entryH1, snr, zLowF, zHighF, ent, sl, tp, rr, lim))
                  {
                   bestScore = score;
                   best.valid = true;
@@ -413,14 +448,16 @@ bool CSignalEngine::Evaluate(const SStructureSnapshot &macroD1,
                   best.basePattern = BASE_NONE;
                   best.confluenceScore = score;
                   best.entryPrice = ent;
+                  best.limitPrice = lim;
                   best.stopLoss = sl;
                   best.takeProfit = tp;
                   best.rrRatio = rr;
-                  best.zoneLow = MathMin(fakeSig.levelPrice, fakeSig.sweepExtreme);
-                  best.zoneHigh = MathMax(fakeSig.levelPrice, fakeSig.sweepExtreme);
+                  best.zoneLow = zLowF;
+                  best.zoneHigh = zHighF;
                   best.signalBarTime = rates[1].time;
                   best.isCounterTrend = isCounter;
                   best.postNewsSetup = isPostNews;
+                  best.setupTag = PA_SetupShortCode(SETUP_FAKEOUT_SWEEP) + "|-|S" + IntegerToString(score);
                   best.summary = fakeSig.reason + " Score=" + IntegerToString(score);
                  }
               }
@@ -447,8 +484,10 @@ bool CSignalEngine::Evaluate(const SStructureSnapshot &macroD1,
                if(score >= reqScore && score > bestScore)
                  {
                   double slAnchor = (dir == TREND_BULL) ? MathMin(rates[1].low, touchTl.projectedPrice) : MathMax(rates[1].high, touchTl.projectedPrice);
-                  double ent = 0.0, sl = 0.0, tp = 0.0, rr = 0.0;
-                  if(BuildRiskReward(dir, slAnchor, avgRange, rates, entryH1, snr, ent, sl, tp, rr))
+                  double zLowT = touchTl.projectedPrice - zoneTol;
+                  double zHighT = touchTl.projectedPrice + zoneTol;
+                  double ent = 0.0, sl = 0.0, tp = 0.0, rr = 0.0, lim = 0.0;
+                  if(BuildRiskReward(dir, slAnchor, avgRange, rates, entryH1, snr, zLowT, zHighT, ent, sl, tp, rr, lim))
                     {
                      bestScore = score;
                      best.valid = true;
@@ -457,14 +496,16 @@ bool CSignalEngine::Evaluate(const SStructureSnapshot &macroD1,
                      best.basePattern = BASE_NONE;
                      best.confluenceScore = score;
                      best.entryPrice = ent;
+                     best.limitPrice = lim;
                      best.stopLoss = sl;
                      best.takeProfit = tp;
                      best.rrRatio = rr;
-                     best.zoneLow = touchTl.projectedPrice - zoneTol;
-                     best.zoneHigh = touchTl.projectedPrice + zoneTol;
+                     best.zoneLow = zLowT;
+                     best.zoneHigh = zHighT;
                      best.signalBarTime = rates[1].time;
                      best.isCounterTrend = isCounter;
                      best.postNewsSetup = isPostNews;
+                     best.setupTag = PA_SetupShortCode(SETUP_TRENDLINE_SNR) + "|-|S" + IntegerToString(score);
                      best.summary = "Trendline Power (" + IntegerToString(touchTl.touchCount) + "T) + SNR Score=" + IntegerToString(score);
                     }
                  }
@@ -472,12 +513,12 @@ bool CSignalEngine::Evaluate(const SStructureSnapshot &macroD1,
            }
         }
 
-      // Candidate 5: Significant Valid SNR / Key Level Rejection.
-      if(m_cfg.enableKeySnrRejection && hasConfirm && !counterImpulse)
+      // Candidate 5: Significant Valid SNR / Key Level Rejection (strict engulfing on true Key Level).
+      if(m_cfg.enableKeySnrRejection && hasConfirm && isEngulf && !counterImpulse)
         {
          double touchRef = (dir == TREND_BULL) ? rates[1].low : rates[1].high;
          SSnrZone keyZone;
-         if(snr.FindZoneNearPrice(touchRef, zoneTol, false, keyZone) && (keyZone.isKeyLevel || keyZone.isValidEngulfSnr))
+         if(snr.FindZoneNearPrice(touchRef, zoneTol, true, keyZone) && keyZone.isKeyLevel && keyZone.isValidEngulfSnr)
            {
             bool validTouch = (dir == TREND_BULL)
                               ? (rates[1].low <= keyZone.priceHigh + zoneTol && rates[1].close >= keyZone.priceLow)
@@ -499,8 +540,8 @@ bool CSignalEngine::Evaluate(const SStructureSnapshot &macroD1,
                if(score >= reqScore && score > bestScore)
                  {
                   double slAnchor = (dir == TREND_BULL) ? MathMin(rates[1].low, keyZone.priceLow) : MathMax(rates[1].high, keyZone.priceHigh);
-                  double ent = 0.0, sl = 0.0, tp = 0.0, rr = 0.0;
-                  if(BuildRiskReward(dir, slAnchor, avgRange, rates, entryH1, snr, ent, sl, tp, rr))
+                  double ent = 0.0, sl = 0.0, tp = 0.0, rr = 0.0, lim = 0.0;
+                  if(BuildRiskReward(dir, slAnchor, avgRange, rates, entryH1, snr, keyZone.priceLow, keyZone.priceHigh, ent, sl, tp, rr, lim))
                     {
                      bestScore = score;
                      best.valid = true;
@@ -509,6 +550,7 @@ bool CSignalEngine::Evaluate(const SStructureSnapshot &macroD1,
                      best.basePattern = BASE_NONE;
                      best.confluenceScore = score;
                      best.entryPrice = ent;
+                     best.limitPrice = lim;
                      best.stopLoss = sl;
                      best.takeProfit = tp;
                      best.rrRatio = rr;
@@ -517,6 +559,7 @@ bool CSignalEngine::Evaluate(const SStructureSnapshot &macroD1,
                      best.signalBarTime = rates[1].time;
                      best.isCounterTrend = isCounter;
                      best.postNewsSetup = isPostNews;
+                     best.setupTag = PA_SetupShortCode(SETUP_KEY_SNR_REJECTION) + "|-|S" + IntegerToString(score);
                      best.summary = "Key/Valid SNR (" + PA_TfToString(keyZone.tf) + ") Score=" + IntegerToString(score);
                     }
                  }

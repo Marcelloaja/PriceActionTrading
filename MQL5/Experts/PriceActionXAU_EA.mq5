@@ -1,6 +1,6 @@
 #property copyright "PriceActionXAU Pure Price Action EA"
-#property version   "1.00"
-#property description "Pure Naked Price Action EA (SNR, Market Structure, RBS/SBR, Base RBR/DBD/DBR/RBD, Swap/Flip, Fakeout, Trendline Power) + Dual-Engine News (ForexFactory, Investing.com, MT5 Calendar) for Exness MT5."
+#property version   "2.01"
+#property description "Pure Naked Price Action EA v2 (HTF W1/D1/H4 SNR, Base, Swap/Flip, Fakeout, Trendline + optional M15 Sniper & Limit Pullback + Major HTF TP Runner + Candle Trailing + CSV Trade Journal + Dual-Engine News)."
 #property strict
 
 #include <PriceActionXAU\Types.mqh>
@@ -46,29 +46,37 @@ input int             InpSessionStartUtc     = 6;           // Session Start Hou
 input int             InpSessionEndUtc       = 17;          // Session End Hour Inclusive (UTC)
 
 input group "4. Exness Risk & Exit Management"
-input ENUM_LOT_MODE   InpLotMode             = LOT_RISK_PERCENT; // Lot Sizing Mode
-input double          InpRiskPercent         = 1.0;         // Risk % Per Trade (when Risk Percent mode)
-input double          InpMaxActualRiskPct    = 3.0;         // Max Real Risk % After Min-Lot Clamp (0 = Off)
-input double          InpFixedLot            = 0.01;        // Fixed Lot Size (when Fixed mode)
-input double          InpMinRR               = 1.6;         // Minimum Risk:Reward to Opposing SNR
-input double          InpDefaultRR           = 2.2;         // Target R:R When Opposing SNR Is Far
-input double          InpSlBufferFactor      = 0.25;        // SL Buffer Beyond Zone/Wick (x Avg Range)
-input double          InpMaxSpreadPoints     = 0.0;         // Max Spread Points (0 = Auto Exness Gold/Forex)
-input double          InpDailyMaxLossPct     = 3.0;         // Daily Max Loss % Circuit Breaker (0 = Off)
-input int             InpMaxOpenSymbol       = 1;           // Max Concurrent Positions This Symbol
-input int             InpMaxOpenTotal        = 3;           // Max Concurrent Positions All Symbols
+input ENUM_LOT_MODE        InpLotMode             = LOT_RISK_PERCENT; // Lot Sizing Mode
+input ENUM_ENTRY_EXEC_MODE InpEntryExecMode       = ENTRY_MARKET;     // Entry Mode (Market vs Pullback Limit)
+input double               InpLimitRetracePct     = 45.0;             // Limit Pullback Retrace (% of Confirm Candle)
+input int                  InpLimitExpiryBars     = 3;                // Limit Order Expiry (Entry TF Bars)
+input double               InpRiskPercent         = 1.0;              // Risk % Per Trade (when Risk Percent mode)
+input double               InpMaxActualRiskPct    = 3.0;              // Max Real Risk % After Min-Lot Clamp (0 = Off)
+input double               InpFixedLot            = 0.01;             // Fixed Lot Size (when Fixed mode)
+input double               InpMinRR               = 1.8;              // Minimum Risk:Reward to Opposing SNR
+input double               InpDefaultRR           = 3.5;              // Target R:R When Major SNR Is Far (Runner)
+input bool                 InpUseMajorTpOnly      = true;             // Target H4/D1/W1 Major SNR Only (Skip Minor H1)
+input double               InpSlBufferFactor      = 0.25;             // SL Buffer Beyond Zone/Wick (x Avg Range)
+input double               InpMaxSpreadPoints     = 0.0;              // Max Spread Points (0 = Auto Exness Gold/Forex)
+input double               InpDailyMaxLossPct     = 3.0;              // Daily Max Loss % Circuit Breaker (0 = Off)
+input int                  InpSlCooldownBars      = 4;                // Cooldown Entry TF Bars After Stop Loss (0 = Off)
+input int                  InpMaxOpenSymbol       = 1;                // Max Concurrent Positions This Symbol
+input int                  InpMaxOpenTotal        = 3;                // Max Concurrent Positions All Symbols
 
-input group "5. Partial TP, Breakeven & Structure Trailing"
-input bool            InpUsePartialTp        = true;        // Enable Partial Take Profit
-input double          InpPartialTpRR         = 1.5;         // Partial TP Trigger (R Multiple)
-input double          InpPartialClosePct     = 50.0;        // % of Position Closed at Partial TP
-input bool            InpUseBreakeven        = true;        // Enable Breakeven Stop
-input double          InpBreakevenTriggerRR  = 0.80;        // Breakeven Trigger (R Multiple)
-input double          InpBreakevenLockPoints = 25.0;        // Profit Lock Above/Below Entry (Points)
-input double          InpStepLockTriggerRR   = 1.25;        // Step-Lock Profit Trigger (R Multiple, 0 = Off)
-input double          InpStepLockProfitRR    = 0.40;        // Profit Locked at Step-Lock Trigger (R Multiple)
-input bool            InpUseStructTrailing   = true;        // Pure Price Action HL/LH Structure Trailing
-input double          InpTrailingBufFactor   = 0.25;        // Structure Trailing Buffer (x Avg Range)
+input group "5. Partial TP, Breakeven & Pure-OHLC Trailing"
+input bool                 InpUsePartialTp        = true;             // Enable Partial Take Profit
+input double               InpPartialTpRR         = 1.5;              // Partial TP Trigger (R Multiple)
+input double               InpPartialClosePct     = 50.0;             // % of Position Closed at Partial TP
+input bool                 InpUseBreakeven        = true;             // Enable Breakeven Stop
+input double               InpBreakevenTriggerRR  = 1.0;              // Breakeven Trigger (R Multiple)
+input double               InpBreakevenLockPoints = 25.0;             // Profit Lock Above/Below Entry (Points)
+input double               InpStepLockTriggerRR   = 1.6;              // Step-Lock Profit Trigger (R Multiple, 0 = Off)
+input double               InpStepLockProfitRR    = 0.60;             // Profit Locked at Step-Lock Trigger (R Multiple)
+input bool                 InpUseStructTrailing   = true;             // Pure Price Action HL/LH Structure Trailing
+input bool                 InpUseCandleTrailing   = true;             // Pure OHLC N-Candle Runner Trailing
+input double               InpCandleTrailStartRR  = 1.8;              // Start Candle Trailing At (R Multiple)
+input int                  InpCandleTrailLookback = 2;                // Closed Candles Behind Trailing SL
+input double               InpTrailingBufFactor   = 0.25;             // Structure/Candle Trailing Buffer (x Avg Range)
 
 input group "6. Dual-Engine News (ForexFactory + Investing + MT5)"
 input bool            InpUseNewsFilter       = true;        // Enable Economic News Filter
@@ -88,9 +96,11 @@ input int             InpNewsRefreshMinutes  = 60;          // News Refresh Inte
 input string          InpUnifiedCsvPath      = "PriceActionXAU\\news_unified.csv"; // Unified CSV Path in Common/Files
 input int             InpBrokerUtcOffset     = 0;           // Strategy Tester Broker UTC Offset (Exness = 0)
 
-input group "7. Execution & Visuals"
+input group "7. Execution, Journal & Visuals"
 input ulong           InpMagicNumber         = 260410;      // EA Magic Number
 input int             InpSlippagePoints      = 30;          // Max Slippage (Points)
+input bool            InpEnableTradeJournal  = true;        // Log Closed Trades by Setup to Common/Files CSV
+input string          InpJournalCsvPath      = "PriceActionXAU\\trade_journal.csv"; // Trade Journal CSV Path
 input bool            InpDrawVisuals         = true;        // Draw SNR, Base, Swings & Trendlines on Chart
 input bool            InpShowHud             = true;        // Show Compact Price Action & News HUD
 
@@ -155,14 +165,19 @@ void PopulateConfig()
    g_cfg.sessionEndHourUtc          = InpSessionEndUtc;
 
    g_cfg.lotMode             = InpLotMode;
+   g_cfg.entryExecMode       = InpEntryExecMode;
+   g_cfg.limitRetracePct     = InpLimitRetracePct;
+   g_cfg.limitExpiryBars     = InpLimitExpiryBars;
    g_cfg.riskPercent         = InpRiskPercent;
    g_cfg.maxActualRiskPct    = InpMaxActualRiskPct;
    g_cfg.fixedLot            = InpFixedLot;
    g_cfg.minRR               = InpMinRR;
    g_cfg.defaultRR           = InpDefaultRR;
+   g_cfg.useMajorTpOnly      = InpUseMajorTpOnly;
    g_cfg.slBufferFactor      = InpSlBufferFactor;
    g_cfg.maxSpreadPoints     = ResolveAutoMaxSpread();
    g_cfg.dailyMaxLossPct     = InpDailyMaxLossPct;
+   g_cfg.slCooldownBars      = InpSlCooldownBars;
    g_cfg.maxOpenTradesSymbol = InpMaxOpenSymbol;
    g_cfg.maxOpenTradesTotal  = InpMaxOpenTotal;
 
@@ -175,6 +190,9 @@ void PopulateConfig()
    g_cfg.stepLockTriggerRR    = InpStepLockTriggerRR;
    g_cfg.stepLockProfitRR     = InpStepLockProfitRR;
    g_cfg.useStructureTrailing = InpUseStructTrailing;
+   g_cfg.useCandleTrailing    = InpUseCandleTrailing;
+   g_cfg.candleTrailStartRR   = InpCandleTrailStartRR;
+   g_cfg.candleTrailLookback  = InpCandleTrailLookback;
    g_cfg.trailingBufferFactor = InpTrailingBufFactor;
 
    g_cfg.useNewsFilter           = InpUseNewsFilter;
@@ -194,10 +212,12 @@ void PopulateConfig()
    g_cfg.unifiedCsvPath          = InpUnifiedCsvPath;
    g_cfg.brokerUtcOffsetFallback = InpBrokerUtcOffset;
 
-   g_cfg.magicNumber    = InpMagicNumber;
-   g_cfg.slippagePoints = InpSlippagePoints;
-   g_cfg.drawVisuals    = InpDrawVisuals;
-   g_cfg.showHud        = InpShowHud;
+   g_cfg.magicNumber        = InpMagicNumber;
+   g_cfg.slippagePoints     = InpSlippagePoints;
+   g_cfg.enableTradeJournal = InpEnableTradeJournal;
+   g_cfg.journalCsvPath     = InpJournalCsvPath;
+   g_cfg.drawVisuals        = InpDrawVisuals;
+   g_cfg.showHud            = InpShowHud;
   }
 
 void RunFullAnalysis(const bool allowTradeExecution)
@@ -205,12 +225,12 @@ void RunFullAnalysis(const bool allowTradeExecution)
    g_msW1.Analyze(g_cfg.macroTf1, 100);
    g_msD1.Analyze(g_cfg.macroTf2, 160);
    g_msH4.Analyze(g_cfg.structTf, 220);
-   g_msH1.Analyze(g_cfg.entryTf,  200);
+   g_msH1.Analyze(g_cfg.entryTf,  220);
 
    g_snr.Rebuild(g_cfg.macroTf1, g_cfg.macroTf2, g_cfg.structTf, g_cfg.entryTf);
    g_advSnr.Analyze(g_cfg.structTf, g_cfg.entryTf, g_snr);
-   // Prioritize structural H4 trendlines; fall back to H1 trendlines when no clean H4 line exists.
-   if(!g_trendline.Analyze(g_cfg.structTf, g_msH4, g_snr))
+   // Prioritize structural H4 trendlines; fall back to entry TF only on H1+.
+   if(!g_trendline.Analyze(g_cfg.structTf, g_msH4, g_snr) && g_cfg.entryTf >= PERIOD_H1)
       g_trendline.Analyze(g_cfg.entryTf, g_msH1, g_snr);
 
    SStructureSnapshot w1Snap = g_msW1.GetSnapshot();
@@ -281,6 +301,7 @@ int OnInit()
 void OnDeinit(const int reason)
   {
    EventKillTimer();
+   g_trade.FlushJournal();
    g_visuals.ClearAll();
   }
 

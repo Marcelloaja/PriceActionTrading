@@ -28,7 +28,7 @@ public:
    int      GetZoneCount() const { return ArraySize(m_zones); }
    bool     GetZone(const int idx, SSnrZone &outZone) const;
    bool     SetZone(const int idx, const SSnrZone &updated);
-   bool     FindNearestOpposingZone(const ENUM_TREND_DIR dir, const double refPrice, SSnrZone &outZone) const;
+   bool     FindNearestOpposingZone(const ENUM_TREND_DIR dir, const double refPrice, SSnrZone &outZone, const bool majorOnly = false) const;
    bool     FindZoneNearPrice(const double price, const double tolerance, const bool keyOnly, SSnrZone &outZone) const;
   };
 
@@ -403,24 +403,25 @@ bool CSnrEngine::Rebuild(const ENUM_TIMEFRAMES macroTf1, const ENUM_TIMEFRAMES m
    if(copied < 30)
       return false;
 
-   MqlRates entryRates[];
-   ArraySetAsSeries(entryRates, true);
-   int copiedEntry = CopyRates(m_symbol, entryTf, 0, 80, entryRates);
-   double avgEntryRange = (copiedEntry >= 25) ? PA_AvgCandleRange(entryRates, 1, 35) : PA_AvgCandleRange(structRates, 1, 35);
-   if(avgEntryRange <= 0.0)
+   // Keep SNR zone clustering on H1+ even when entry triggers run on M15 to avoid noisy micro-zones.
+   ENUM_TIMEFRAMES zoneAnchorTf = (entryTf < PERIOD_H1) ? PERIOD_H1 : entryTf;
+   MqlRates anchorRates[];
+   ArraySetAsSeries(anchorRates, true);
+   int copiedAnchor = CopyRates(m_symbol, zoneAnchorTf, 0, 80, anchorRates);
+   double avgAnchorRange = (copiedAnchor >= 25) ? PA_AvgCandleRange(anchorRates, 1, 35) : PA_AvgCandleRange(structRates, 1, 35);
+   if(avgAnchorRange <= 0.0)
       return false;
 
-   // Anchor zone clustering to entry TF range to prevent wide H4 bands from snowball-merging.
-   double mergeDist = avgEntryRange * m_zoneMergeFactor;
-   double pivotBandCap = avgEntryRange * 0.70;
+   double mergeDist = avgAnchorRange * m_zoneMergeFactor;
+   double pivotBandCap = avgAnchorRange * 0.70;
 
    ExtractTimeframeZones(macroTf1, 100, mergeDist, pivotBandCap);
    ExtractTimeframeZones(macroTf2, 160, mergeDist, pivotBandCap);
    ExtractTimeframeZones(structTf, 220, mergeDist, pivotBandCap);
-   if(entryTf != structTf)
-      ExtractTimeframeZones(entryTf, 160, mergeDist * 0.75, pivotBandCap * 0.85);
+   if(zoneAnchorTf != structTf)
+      ExtractTimeframeZones(zoneAnchorTf, 160, mergeDist * 0.75, pivotBandCap * 0.85);
 
-   ScoreAndClassifyZones(structRates, avgEntryRange);
+   ScoreAndClassifyZones(structRates, avgAnchorRange);
    return (ArraySize(m_zones) > 0);
   }
 
@@ -440,7 +441,7 @@ bool CSnrEngine::SetZone(const int idx, const SSnrZone &updated)
    return true;
   }
 
-bool CSnrEngine::FindNearestOpposingZone(const ENUM_TREND_DIR dir, const double refPrice, SSnrZone &outZone) const
+bool CSnrEngine::FindNearestOpposingZone(const ENUM_TREND_DIR dir, const double refPrice, SSnrZone &outZone, const bool majorOnly) const
   {
    bool found = false;
    double bestDist = DBL_MAX;
@@ -449,6 +450,9 @@ bool CSnrEngine::FindNearestOpposingZone(const ENUM_TREND_DIR dir, const double 
    for(int i = 0; i < total; i++)
      {
       if(m_zones[i].strengthScore < 3)
+         continue;
+      // Ignore minor H1 zones in runner mode so TP targets institutional HTF Key Levels.
+      if(majorOnly && PA_TfWeight(m_zones[i].tf) < 2 && !m_zones[i].isKeyLevel && m_zones[i].strengthScore < 7)
          continue;
 
       if(dir == TREND_BULL && m_zones[i].priceLow > refPrice)

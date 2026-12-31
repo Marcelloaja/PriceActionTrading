@@ -91,6 +91,12 @@ enum ENUM_LOT_MODE
    LOT_FIXED        = 1
   };
 
+enum ENUM_ENTRY_EXEC_MODE
+  {
+   ENTRY_MARKET         = 0,
+   ENTRY_LIMIT_PULLBACK = 1
+  };
+
 struct SSwingPoint
   {
    int              barIndex;
@@ -201,6 +207,7 @@ struct STradeSetup
    ENUM_BASE_PATTERN basePattern;
    int               confluenceScore;
    double            entryPrice;
+   double            limitPrice;
    double            stopLoss;
    double            takeProfit;
    double            rrRatio;
@@ -209,6 +216,7 @@ struct STradeSetup
    datetime          signalBarTime;
    bool              isCounterTrend;
    bool              postNewsSetup;
+   string            setupTag;
    string            summary;
   };
 
@@ -243,28 +251,36 @@ struct SEaConfig
    int             sessionStartHourUtc;
    int             sessionEndHourUtc;
 
-   ENUM_LOT_MODE   lotMode;
-   double          riskPercent;
-   double          maxActualRiskPct;
-   double          fixedLot;
-   double          minRR;
-   double          defaultRR;
-   double          slBufferFactor;
-   double          maxSpreadPoints;
-   double          dailyMaxLossPct;
-   int             maxOpenTradesSymbol;
-   int             maxOpenTradesTotal;
+   ENUM_LOT_MODE        lotMode;
+   ENUM_ENTRY_EXEC_MODE entryExecMode;
+   double               limitRetracePct;
+   int                  limitExpiryBars;
+   double               riskPercent;
+   double               maxActualRiskPct;
+   double               fixedLot;
+   double               minRR;
+   double               defaultRR;
+   bool                 useMajorTpOnly;
+   double               slBufferFactor;
+   double               maxSpreadPoints;
+   double               dailyMaxLossPct;
+   int                  slCooldownBars;
+   int                  maxOpenTradesSymbol;
+   int                  maxOpenTradesTotal;
 
-   bool            usePartialTp;
-   double          partialTpRR;
-   double          partialClosePct;
-   bool            useBreakeven;
-   double          breakevenTriggerRR;
-   double          breakevenLockPoints;
-   double          stepLockTriggerRR;
-   double          stepLockProfitRR;
-   bool            useStructureTrailing;
-   double          trailingBufferFactor;
+   bool                 usePartialTp;
+   double               partialTpRR;
+   double               partialClosePct;
+   bool                 useBreakeven;
+   double               breakevenTriggerRR;
+   double               breakevenLockPoints;
+   double               stepLockTriggerRR;
+   double               stepLockProfitRR;
+   bool                 useStructureTrailing;
+   bool                 useCandleTrailing;
+   double               candleTrailStartRR;
+   int                  candleTrailLookback;
+   double               trailingBufferFactor;
 
    bool            useNewsFilter;
    bool            filterMediumImpact;
@@ -285,6 +301,8 @@ struct SEaConfig
 
    ulong           magicNumber;
    int             slippagePoints;
+   bool            enableTradeJournal;
+   string          journalCsvPath;
    bool            drawVisuals;
    bool            showHud;
   };
@@ -587,6 +605,19 @@ string PA_SetupToString(const ENUM_SETUP_TYPE st)
       case SETUP_FAKEOUT_SWEEP:     return "Fakeout Sweep";
       case SETUP_TRENDLINE_SNR:     return "Trendline + SNR";
       default:                      return "None";
+     }
+  }
+
+string PA_SetupShortCode(const ENUM_SETUP_TYPE st)
+  {
+   switch(st)
+     {
+      case SETUP_RBS_SBR_BASE:      return "RBS_BASE";
+      case SETUP_SWAP_FLIP:         return "SWAP_FLIP";
+      case SETUP_KEY_SNR_REJECTION: return "KEY_SNR";
+      case SETUP_FAKEOUT_SWEEP:     return "FAKEOUT";
+      case SETUP_TRENDLINE_SNR:     return "TL_SNR";
+      default:                      return "NONE";
      }
   }
 

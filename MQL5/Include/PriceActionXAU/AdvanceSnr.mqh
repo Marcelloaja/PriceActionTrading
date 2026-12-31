@@ -329,12 +329,14 @@ void CAdvanceSnr::EvaluateFlipsAndPullbacks(const ENUM_TIMEFRAMES structTf, cons
 
 bool CAdvanceSnr::Analyze(const ENUM_TIMEFRAMES structTf, const ENUM_TIMEFRAMES entryTf, CSnrEngine &snr)
   {
+   // Scan Base and Flip lifecycles on H1+ even in M15 Sniper mode to preserve HTF zone quality.
+   ENUM_TIMEFRAMES scanTf = (entryTf < PERIOD_H1) ? PERIOD_H1 : entryTf;
    ArrayResize(m_bases, 0);
    ScanBasesOnTf(structTf, 160, snr);
-   if(entryTf != structTf)
-      ScanBasesOnTf(entryTf, 140, snr);
+   if(scanTf != structTf)
+      ScanBasesOnTf(scanTf, 140, snr);
 
-   EvaluateFlipsAndPullbacks(structTf, entryTf, snr);
+   EvaluateFlipsAndPullbacks(structTf, scanTf, snr);
    return true;
   }
 
