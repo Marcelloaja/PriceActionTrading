@@ -4,9 +4,10 @@ param(
 
 $ErrorActionPreference = "Stop"
 $projectRoot = Split-Path -Parent $PSScriptRoot
-$srcExperts  = Join-Path $projectRoot "MQL5\Experts"
-$srcInclude  = Join-Path $projectRoot "MQL5\Include\PriceActionXAU"
-$srcPresets  = Join-Path $projectRoot "Presets"
+$srcExperts    = Join-Path $projectRoot "MQL5\Experts"
+$srcIndicators = Join-Path $projectRoot "MQL5\Indicators"
+$srcInclude    = Join-Path $projectRoot "MQL5\Include\PriceActionXAU"
+$srcPresets    = Join-Path $projectRoot "Presets"
 
 if (-not $TargetTerminalDir) {
     $metaRoot = Join-Path $env:APPDATA "MetaQuotes\Terminal"
@@ -30,23 +31,31 @@ if (-not $TargetTerminalDir) {
     $TargetTerminalDir = if ($exnessMatch) { $exnessMatch.FullName } else { $candidates[0].FullName }
 }
 
-$dstExperts = Join-Path $TargetTerminalDir "MQL5\Experts\PriceActionXAU"
-$dstInclude = Join-Path $TargetTerminalDir "MQL5\Include\PriceActionXAU"
-$dstPresets = Join-Path $TargetTerminalDir "MQL5\Presets"
+$dstExperts    = Join-Path $TargetTerminalDir "MQL5\Experts\PriceActionXAU"
+$dstIndicators = Join-Path $TargetTerminalDir "MQL5\Indicators\PriceActionXAU"
+$dstInclude    = Join-Path $TargetTerminalDir "MQL5\Include\PriceActionXAU"
+$dstPresets    = Join-Path $TargetTerminalDir "MQL5\Presets"
 
-New-Item -ItemType Directory -Force -Path $dstExperts, $dstInclude, $dstPresets | Out-Null
+New-Item -ItemType Directory -Force -Path $dstExperts, $dstIndicators, $dstInclude, $dstPresets | Out-Null
 
 Copy-Item (Join-Path $srcExperts "*.mq5") $dstExperts -Force
 Get-ChildItem (Join-Path $srcExperts "*.ex5") -ErrorAction SilentlyContinue | ForEach-Object {
     Copy-Item $_.FullName $dstExperts -Force
 }
+if (Test-Path $srcIndicators) {
+    Copy-Item (Join-Path $srcIndicators "*.mq5") $dstIndicators -Force
+    Get-ChildItem (Join-Path $srcIndicators "*.ex5") -ErrorAction SilentlyContinue | ForEach-Object {
+        Copy-Item $_.FullName $dstIndicators -Force
+    }
+}
 Copy-Item (Join-Path $srcInclude "*.mqh") $dstInclude -Force
 Copy-Item (Join-Path $srcPresets "*.set") $dstPresets -Force
 
 Write-Host "Instalasi selesai ke: $TargetTerminalDir" -ForegroundColor Green
-Write-Host "  Experts : $dstExperts"
-Write-Host "  Include : $dstInclude"
-Write-Host "  Presets : $dstPresets"
+Write-Host "  Experts    : $dstExperts"
+Write-Host "  Indicators : $dstIndicators"
+Write-Host "  Include    : $dstInclude"
+Write-Host "  Presets    : $dstPresets"
 Write-Host ""
 Write-Host "Langkah berikutnya di MT5:"
 Write-Host "1. Tools -> Options -> Expert Advisors -> centang Allow WebRequest for listed URL -> tambahkan https://nfs.faireconomy.media"
